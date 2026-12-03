@@ -1,0 +1,304 @@
+pub mod b2bua;
+pub mod router;
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use anyhow::{Context, Result};
+use rsipstack::EndpointBuilder;
+use rsipstack::dialog::dialog::Dialog;
+use rsipstack::dialog::dialog_layer::DialogLayer;
+use rsipstack::sip::prelude::HeadersExt;
+use rsipstack::sip::{Header, Method, StatusCode};
+use rsipstack::transaction::{Endpoint, TransactionReceiver};
+use rsipstack::transport::udp::UdpConnection;
+use rsipstack::transport::{SipConnection, TcpListenerConnection, TransportLayer};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, error, info, warn};
+
+use crate::config::{RealmConfig, SipTransport};
+use crate::guard::GuardDecision;
+use crate::media::rtp::PortAllocator;
+use crate::sip::b2bua::B2buaContext;
+use crate::sip::router::RoutingEngine;
+use crate::state::AppState;
+
+const DRAIN_RETRY_AFTER_SECS: u32 = 30;
+
+pub struct RealmRuntime {
+    pub name: String,
+    pub local_addr: SocketAddr,
+    pub sip_advertise: SocketAddr,
+    pub rtp_advertise_ip: IpAddr,
+    pub endpoint: Endpoint,
+    pub dialog_layer: Arc<DialogLayer>,
+    pub ports: Arc<PortAllocator>,
+    cancel: CancellationToken,
+}
+
+impl RealmRuntime {
+    async fn bind(cfg: &RealmConfig) -> Result<Self> {
+        let cancel = CancellationToken::new();
+        let transport_layer = TransportLayer::new(cancel.clone());
+
+        let sip_bind: SocketAddr = cfg
+            .sip_bind
+            .parse()
+            .with_context(|| format!("Realm {} sip_bind 解析失败", cfg.name))?;
+        let external: Option<SocketAddr> = match &cfg.sip_advertise {
+            Some(adv) => Some(
+                adv.parse()
+                    .with_context(|| format!("Realm {} sip_advertise 解析失败", cfg.name))?,
+            ),
+            None => None,
+        };
+
+        let mut bound_port = sip_bind.port();
+        if cfg.transports.contains(&SipTransport::Udp) {
+            let udp =
+                UdpConnection::create_connection(sip_bind, external, Some(cancel.child_token()))
+                    .await
+                    .with_context(|| {
+                        format!("Realm {} 绑定 SIP UDP {} 失败", cfg.name, sip_bind)
+                    })?;
+            bound_port = udp
+                .get_addr()
+                .get_socketaddr()
+                .map(|a| a.port())
+                .unwrap_or(sip_bind.port());
+            transport_layer.add_transport(udp.into());
+        }
+
+        if cfg.transports.contains(&SipTransport::Tcp) {
+            let tcp_bind = SocketAddr::new(sip_bind.ip(), bound_port);
+            let tcp = TcpListenerConnection::new(tcp_bind, external)
+                .await
+                .with_context(|| format!("Realm {} 绑定 SIP TCP {} 失败", cfg.name, tcp_bind))?;
+            transport_layer.add_transport(tcp.into());
+        }
+
+        let local_addr = SocketAddr::new(sip_bind.ip(), bound_port);
+        let sip_advertise = external.unwrap_or_else(|| {
+            if local_addr.ip().is_unspecified() {
+                SocketAddr::new(IpAddr::from([127, 0, 0, 1]), bound_port)
+            } else {
+                local_addr
+            }
+        });
+
+        let rtp_bind_ip: IpAddr = cfg
+            .rtp_bind_ip
+            .parse()
+            .with_context(|| format!("Realm {} rtp_bind_ip 解析失败", cfg.name))?;
+        let rtp_advertise_ip = match &cfg.rtp_advertise_ip {
+            Some(s) => s
+                .parse()
+                .with_context(|| format!("Realm {} rtp_advertise_ip 解析失败", cfg.name))?,
+            None => {
+                if !rtp_bind_ip.is_unspecified() {
+                    rtp_bind_ip
+                } else {
+                    sip_advertise.ip()
+                }
+            }
+        };
+
+        let endpoint = EndpointBuilder::new()
+            .with_cancel_token(cancel.clone())
+            .with_transport_layer(transport_layer)
+            .with_user_agent("RustSBC/0.1")
+            .build();
+        let dialog_layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
+        let ports = Arc::new(PortAllocator::new(
+            rtp_bind_ip,
+            cfg.rtp_port_min,
+            cfg.rtp_port_max,
+        ));
+
+        info!(
+            realm = %cfg.name,
+            %local_addr,
+            %sip_advertise,
+            %rtp_advertise_ip,
+            rtp_range = %format!("{}..={}", cfg.rtp_port_min, cfg.rtp_port_max),
+            "SIP realm bound"
+        );
+
+        Ok(Self {
+            name: cfg.name.clone(),
+            local_addr,
+            sip_advertise,
+            rtp_advertise_ip,
+            endpoint,
+            dialog_layer,
+            ports,
+            cancel,
+        })
+    }
+
+    fn shutdown(&self) {
+        self.cancel.cancel();
+        self.endpoint.shutdown();
+    }
+}
+
+/// 多 Realm SIP/B2BUA 运行引擎。
+pub struct SbcEngine {
+    realms: Arc<HashMap<String, Arc<RealmRuntime>>>,
+    shutdown: CancellationToken,
+}
+
+impl SbcEngine {
+    pub async fn start(state: Arc<AppState>, shutdown: CancellationToken) -> Result<Self> {
+        let cfg = state.config.load();
+        let mut realms_map = HashMap::new();
+        for rc in cfg.realms.iter().filter(|r| r.enabled) {
+            let rt = Arc::new(RealmRuntime::bind(rc).await?);
+            realms_map.insert(rc.name.clone(), rt);
+        }
+        let realms = Arc::new(realms_map);
+        let router = Arc::new(RoutingEngine::new());
+        let ctx = Arc::new(B2buaContext {
+            state: state.clone(),
+            router,
+            realms: realms.clone(),
+        });
+
+        for realm in realms.values() {
+            let incoming = realm.endpoint.incoming_transactions()?;
+            let ep = realm.endpoint.inner.clone();
+            let r_name = realm.name.clone();
+            tokio::spawn(async move {
+                if let Err(e) = ep.serve().await {
+                    error!(realm = %r_name, error = %e, "SIP endpoint stopped");
+                }
+            });
+            tokio::spawn(incoming_loop(incoming, realm.clone(), ctx.clone()));
+        }
+
+        let shutdown_realms = realms.clone();
+        let shutdown_state = state.clone();
+        let token = shutdown.clone();
+        tokio::spawn(async move {
+            token.cancelled().await;
+            info!("shutting down SIP realms and active calls");
+            shutdown_state.hangup_all_calls();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            for r in shutdown_realms.values() {
+                r.shutdown();
+            }
+        });
+
+        Ok(Self { realms, shutdown })
+    }
+
+    pub fn realm_local_addr(&self, name: &str) -> Option<SocketAddr> {
+        self.realms.get(name).map(|r| r.local_addr)
+    }
+
+    pub fn stop(&self) {
+        self.shutdown.cancel();
+    }
+}
+
+async fn incoming_loop(
+    mut incoming: TransactionReceiver,
+    realm: Arc<RealmRuntime>,
+    ctx: Arc<B2buaContext>,
+) {
+    while let Some(mut tx) = incoming.recv().await {
+        let method = tx.original.method;
+        let in_dialog = tx
+            .original
+            .to_header()
+            .ok()
+            .and_then(|t| t.tag().ok().flatten())
+            .is_some();
+
+        let cfg = ctx.state.config.load();
+        let src_ip = extract_source_ip(&tx.original);
+
+        // 1. 入口边界安全护卫（非对话内请求，命中即静默丢弃）
+        if !in_dialog
+            && method != Method::Ack
+            && let Some(ip) = src_ip
+        {
+            let ua = extract_user_agent(&tx.original);
+            if let GuardDecision::Drop(reason) =
+                ctx.state.guard.check(&cfg.security, ip, ua.as_deref())
+            {
+                ctx.state.blocked_packets.fetch_add(1, Ordering::Relaxed);
+                warn!(realm = %realm.name, %ip, ?reason, %method, "edge guard silently dropped request");
+                continue;
+            }
+        }
+
+        // 2. 排空模式：拒绝新呼入与探活
+        if !in_dialog
+            && matches!(method, Method::Invite | Method::Options)
+            && ctx.state.is_draining()
+        {
+            tokio::spawn(async move {
+                tx.reply_with(
+                    StatusCode::ServiceUnavailable,
+                    vec![Header::RetryAfter(
+                        DRAIN_RETRY_AFTER_SECS.to_string().into(),
+                    )],
+                    None,
+                )
+                .await
+                .ok();
+            });
+            continue;
+        }
+
+        // 3. 新呼入 INVITE -> 启动 B2BUA 双腿会话
+        if method == Method::Invite && !in_dialog {
+            b2bua::handle_inbound_invite(ctx.clone(), realm.clone(), cfg, src_ip, tx).await;
+            continue;
+        }
+
+        // 4. 对话内请求（BYE / ACK / CANCEL / re-INVITE / UPDATE / INFO）分发给对应 Dialog
+        if let Some(Dialog::Invite(mut dialog)) = realm.dialog_layer.match_dialog(&tx) {
+            tokio::spawn(async move {
+                if let Err(e) = dialog.handle(&mut tx).await {
+                    debug!(error = %e, "in-dialog transaction handling finished with error");
+                }
+            });
+            continue;
+        }
+
+        // 5. 其他对话外请求
+        let status = match method {
+            Method::Ack => continue,
+            Method::Options => StatusCode::OK,
+            Method::Bye | Method::Cancel | Method::Invite | Method::Update | Method::Info => {
+                StatusCode::CallTransactionDoesNotExist
+            }
+            _ => StatusCode::MethodNotAllowed,
+        };
+        tokio::spawn(async move {
+            tx.reply(status).await.ok();
+        });
+    }
+}
+
+fn extract_source_ip(req: &rsipstack::sip::Request) -> Option<IpAddr> {
+    let via = req.via_header().ok()?;
+    let (_, hp) = SipConnection::parse_target_from_via(via).ok()?;
+    match hp.host {
+        rsipstack::sip::Host::IpAddr(ip) => Some(ip),
+        _ => None,
+    }
+}
+
+fn extract_user_agent(req: &rsipstack::sip::Request) -> Option<String> {
+    for h in req.headers.iter() {
+        if let Header::UserAgent(ua) = h {
+            return Some(ua.value().to_string());
+        }
+    }
+    None
+}

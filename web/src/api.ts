@@ -73,6 +73,41 @@ export interface SecurityBan {
   created_at: string
 }
 
+export interface ActiveCall {
+  id: string
+  call_id: string
+  caller: string
+  callee: string
+  inbound_realm: string
+  outbound_realm: string
+  peer: string
+  state: string
+  media_mode: string
+  started_at: string
+  answered_at?: string | null
+  duration_secs: number
+  media: {
+    leg_a_rx_packets: number
+    leg_b_rx_packets: number
+    leg_a_rx_bytes: number
+    leg_b_rx_bytes: number
+  }
+}
+
+export interface CdrRecord {
+  id: number
+  call_id: string
+  caller: string
+  callee: string
+  inbound_realm: string
+  outbound_realm: string
+  started_at: string
+  answered_at?: string | null
+  ended_at: string
+  duration_secs: number
+  hangup_cause: string
+}
+
 const TOKEN_KEY = 'rustsbc_token'
 
 export function getToken(): string | null {
@@ -157,4 +192,7 @@ export const api = {
       body: JSON.stringify({ ip, reason, ttl_secs: ttl_secs || null }),
     }),
   removeBan: (id: number) => request(`/security/bans/${id}`, { method: 'DELETE' }),
+  listCalls: () => request<ActiveCall[]>('/calls'),
+  hangupCall: (id: string) => request(`/calls/${id}/hangup`, { method: 'POST' }),
+  listCdrs: () => request<CdrRecord[]>('/cdrs'),
 }

@@ -11,8 +11,8 @@
 ## 核心特性（规划与进度）
 
 - [x] **M0 工程骨架**：Rust 单二进制内嵌 Web UI（`rust-embed`）、SQLite WAL 配置中心、`ArcSwap` 无锁配置快照、Admin API、CNB + GitHub 双平台 CI/Release、ECS 一键部署脚本
-- [ ] **M1 核心 MVP**：多 Realm（`bind` + `advertise`）、SIP B2BUA 状态机（早媒体/CANCEL/re-INVITE/Failover）、Plain RTP/RTCP 对称中继、上游 OPTIONS 探活、入口 ACL/限流/扫描器静默丢弃、Web 拓扑向导与热加载
-- [ ] **M2 注册中心与排障**：内置 SIP Registrar（本地 SQLite / HTTP Webhook 鉴权、多端 Location、NAT 保活）、B 腿 401/407 鉴权与向上游注册、SIP over TLS（`rustls`）、Web 内置 SIP 时序流程图、CDR 话单
+- [x] **M1 核心 MVP**：多 Realm（`bind` + `advertise`）、SIP B2BUA 状态机（早媒体/CANCEL 竞态/re-INVITE/503 Failover/CDR 落库）、Plain RTP/RTCP 对称防劫持中继、入口 Edge Guard（ACL/黑名单/限流/扫描器静默丢弃）、Web 活跃通话监控与一键强拆
+- [ ] **M2 注册中心与排障**：内置 SIP Registrar（本地 SQLite / HTTP Webhook 鉴权、多端 Location、NAT 保活）、上游 OPTIONS 探活、B 腿 401/407 鉴权与向上游注册、SIP over TLS（`rustls`）、Web 内置 SIP 时序流程图
 - [ ] **M3 WebRTC 网关与 SRTP**：WS/WSS 长连接绑定、`str0m`（`ICE-Lite` + 纯 Rust `dimpl` DTLS-SRTP + RTCP-mux）↔ 明文 RTP / SDES-SRTP 转换
 - [ ] **M4 运营级增强**：Mid-Registrar、Header 改写规则引擎、Session Timers（RFC 4028）、PRACK、HEP v3 导出、Prometheus `/metrics`、ECS 高并发长稳压测
 

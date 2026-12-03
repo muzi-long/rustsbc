@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use rustsbc::config::BootstrapConfig;
+use rustsbc::sip::SbcEngine;
 use rustsbc::state::AppState;
 use rustsbc::storage::Storage;
 use rustsbc::web;
@@ -99,6 +101,18 @@ async fn run_serve(config_path: Option<&Path>) -> Result<()> {
         init.jwt_secret,
     ));
 
+    let shutdown = CancellationToken::new();
+    let _sbc_engine = match SbcEngine::start(state.clone(), shutdown.clone()).await {
+        Ok(engine) => Some(engine),
+        Err(e) => {
+            warn!(
+                error = %e,
+                "SIP Realm 启动失败（可能端口被占用或配置待调整），Web 管理台将继续运行以便修正配置"
+            );
+            None
+        }
+    };
+
     let addr: SocketAddr = boot
         .server
         .admin_listen
@@ -118,8 +132,12 @@ async fn run_serve(config_path: Option<&Path>) -> Result<()> {
         "RustSBC 启动完成"
     );
 
+    let shutdown_for_web = shutdown.clone();
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            shutdown_for_web.cancel();
+        })
         .await
         .context("Web 管理服务异常退出")?;
 

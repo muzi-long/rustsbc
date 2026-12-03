@@ -1,10 +1,14 @@
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::{RuntimeConfig, SharedConfig};
+use crate::guard::EdgeGuard;
+use crate::media::rtp::{MediaBridge, MediaStats};
 use crate::storage::Storage;
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,9 +32,43 @@ pub struct SystemStatus {
     pub metrics: RuntimeMetrics,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveCallSnapshot {
+    pub id: String,
+    pub call_id: String,
+    pub caller: String,
+    pub callee: String,
+    pub inbound_realm: String,
+    pub outbound_realm: String,
+    pub peer: String,
+    pub state: String,
+    pub media_mode: String,
+    pub started_at: String,
+    pub answered_at: Option<String>,
+    pub duration_secs: i64,
+    pub media: MediaStats,
+}
+
+pub struct ActiveCallRecord {
+    pub id: String,
+    pub call_id: String,
+    pub caller: String,
+    pub callee: String,
+    pub inbound_realm: String,
+    pub outbound_realm: String,
+    pub peer: String,
+    pub state: String,
+    pub media_mode: String,
+    pub started_at: DateTime<Utc>,
+    pub answered_at: Option<DateTime<Utc>>,
+    pub bridge: Option<Arc<MediaBridge>>,
+    pub hangup: CancellationToken,
+}
+
 pub struct AppState {
     pub config: SharedConfig,
     pub storage: Arc<Storage>,
+    pub guard: Arc<EdgeGuard>,
     pub jwt_secret: String,
     pub started_at: DateTime<Utc>,
     pub active_revision: AtomicI64,
@@ -39,6 +77,7 @@ pub struct AppState {
     pub total_calls: AtomicU64,
     pub active_registrations: AtomicU64,
     pub blocked_packets: AtomicU64,
+    calls: Mutex<HashMap<String, ActiveCallRecord>>,
 }
 
 impl AppState {
@@ -48,9 +87,14 @@ impl AppState {
         storage: Arc<Storage>,
         jwt_secret: String,
     ) -> Self {
+        let guard = Arc::new(EdgeGuard::new());
+        if let Ok(bans) = storage.list_bans() {
+            guard.sync_bans(&bans);
+        }
         Self {
             config: SharedConfig::new(initial_config),
             storage,
+            guard,
             jwt_secret,
             started_at: Utc::now(),
             active_revision: AtomicI64::new(active_revision),
@@ -59,6 +103,13 @@ impl AppState {
             total_calls: AtomicU64::new(0),
             active_registrations: AtomicU64::new(0),
             blocked_packets: AtomicU64::new(0),
+            calls: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn sync_bans_from_storage(&self) {
+        if let Ok(bans) = self.storage.list_bans() {
+            self.guard.sync_bans(&bans);
         }
     }
 
@@ -68,6 +119,82 @@ impl AppState {
 
     pub fn set_draining(&self, draining: bool) {
         self.draining.store(draining, Ordering::Relaxed);
+    }
+
+    pub fn register_call(&self, rec: ActiveCallRecord) {
+        let id = rec.id.clone();
+        self.calls.lock().expect("calls lock").insert(id, rec);
+        self.active_calls.fetch_add(1, Ordering::Relaxed);
+        self.total_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn mark_call_answered(
+        &self,
+        id: &str,
+        outbound_realm: &str,
+        peer: &str,
+        bridge: Option<Arc<MediaBridge>>,
+    ) {
+        if let Some(rec) = self.calls.lock().expect("calls lock").get_mut(id) {
+            rec.state = "answered".to_string();
+            rec.outbound_realm = outbound_realm.to_string();
+            rec.peer = peer.to_string();
+            rec.answered_at = Some(Utc::now());
+            if bridge.is_some() {
+                rec.bridge = bridge;
+            }
+        }
+    }
+
+    pub fn unregister_call(&self, id: &str) {
+        if self.calls.lock().expect("calls lock").remove(id).is_some() {
+            let _ = self
+                .active_calls
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(1))
+                });
+        }
+    }
+
+    pub fn hangup_call(&self, id: &str) -> bool {
+        if let Some(rec) = self.calls.lock().expect("calls lock").get(id) {
+            rec.hangup.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn hangup_all_calls(&self) {
+        let map = self.calls.lock().expect("calls lock");
+        for rec in map.values() {
+            rec.hangup.cancel();
+        }
+    }
+
+    pub fn list_active_calls(&self) -> Vec<ActiveCallSnapshot> {
+        let now = Utc::now();
+        let map = self.calls.lock().expect("calls lock");
+        let mut out: Vec<ActiveCallSnapshot> = map
+            .values()
+            .map(|r| ActiveCallSnapshot {
+                id: r.id.clone(),
+                call_id: r.call_id.clone(),
+                caller: r.caller.clone(),
+                callee: r.callee.clone(),
+                inbound_realm: r.inbound_realm.clone(),
+                outbound_realm: r.outbound_realm.clone(),
+                peer: r.peer.clone(),
+                state: r.state.clone(),
+                media_mode: r.media_mode.clone(),
+                started_at: r.started_at.to_rfc3339(),
+                answered_at: r.answered_at.map(|t| t.to_rfc3339()),
+                duration_secs: (now - r.started_at).num_seconds().max(0),
+                media: r.bridge.as_ref().map(|b| b.stats()).unwrap_or_default(),
+            })
+            .collect();
+        out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        out
     }
 
     pub fn status(&self) -> SystemStatus {

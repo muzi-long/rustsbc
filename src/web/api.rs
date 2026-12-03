@@ -32,6 +32,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/security/bans", get(list_bans).post(add_ban))
         .route("/security/bans/{id}", delete(remove_ban))
         .route("/calls", get(list_calls))
+        .route("/calls/{id}/hangup", post(hangup_call))
+        .route("/cdrs", get(list_cdrs))
         .route("/registrations", get(list_registrations))
 }
 
@@ -317,6 +319,7 @@ async fn add_ban(
         .storage
         .add_ban(&req.ip, &req.reason, req.ttl_secs)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.sync_bans_from_storage();
     Ok((StatusCode::CREATED, Json(ban)))
 }
 
@@ -332,12 +335,35 @@ async fn remove_ban(
     if !ok {
         return Err(err_resp(StatusCode::NOT_FOUND, "封禁记录不存在"));
     }
+    state.sync_bans_from_storage();
     Ok(Json(serde_json::json!({ "deleted": true })))
 }
 
-async fn list_calls(_claims: Claims) -> impl IntoResponse {
-    // M1 接入 B2BUA SessionTable 后返回活跃通话列表
-    Json(serde_json::json!([]))
+async fn list_calls(_claims: Claims, State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.list_active_calls())
+}
+
+async fn hangup_call(
+    _claims: Claims,
+    Path(id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if state.hangup_call(&id) {
+        Ok(Json(serde_json::json!({ "hangup": true, "id": id })))
+    } else {
+        Err(err_resp(StatusCode::NOT_FOUND, "通话不存在或已结束"))
+    }
+}
+
+async fn list_cdrs(
+    _claims: Claims,
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let rows = state
+        .storage
+        .list_cdrs(100)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(rows))
 }
 
 async fn list_registrations(_claims: Claims) -> impl IntoResponse {

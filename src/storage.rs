@@ -71,6 +71,35 @@ pub struct SecurityBan {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdrRecord {
+    pub id: i64,
+    pub call_id: String,
+    pub caller: String,
+    pub callee: String,
+    pub inbound_realm: String,
+    pub outbound_realm: String,
+    pub started_at: String,
+    pub answered_at: Option<String>,
+    pub ended_at: String,
+    pub duration_secs: i64,
+    pub hangup_cause: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewCdr {
+    pub call_id: String,
+    pub caller: String,
+    pub callee: String,
+    pub inbound_realm: String,
+    pub outbound_realm: String,
+    pub started_at: String,
+    pub answered_at: Option<String>,
+    pub ended_at: String,
+    pub duration_secs: i64,
+    pub hangup_cause: String,
+}
+
 #[derive(Debug)]
 pub struct InitOutcome {
     pub jwt_secret: String,
@@ -447,6 +476,55 @@ impl Storage {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let n = conn.execute("DELETE FROM security_bans WHERE id = ?1", params![id])?;
         Ok(n > 0)
+    }
+
+    pub fn insert_cdr(&self, cdr: &NewCdr) -> Result<i64> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO cdrs (call_id, caller, callee, inbound_realm, outbound_realm, started_at, answered_at, ended_at, duration_secs, hangup_cause)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                cdr.call_id,
+                cdr.caller,
+                cdr.callee,
+                cdr.inbound_realm,
+                cdr.outbound_realm,
+                cdr.started_at,
+                cdr.answered_at,
+                cdr.ended_at,
+                cdr.duration_secs,
+                cdr.hangup_cause,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_cdrs(&self, limit: usize) -> Result<Vec<CdrRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, call_id, caller, callee, inbound_realm, outbound_realm, started_at, answered_at, ended_at, duration_secs, hangup_cause
+             FROM cdrs
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(CdrRecord {
+                    id: r.get(0)?,
+                    call_id: r.get(1)?,
+                    caller: r.get(2)?,
+                    callee: r.get(3)?,
+                    inbound_realm: r.get(4)?,
+                    outbound_realm: r.get(5)?,
+                    started_at: r.get(6)?,
+                    answered_at: r.get(7)?,
+                    ended_at: r.get(8)?,
+                    duration_secs: r.get(9)?,
+                    hangup_cause: r.get(10)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 }
 

@@ -6,6 +6,8 @@ import {
   LogOut,
   Network,
   PauseCircle,
+  PhoneCall,
+  PhoneOff,
   PlayCircle,
   RefreshCw,
   Shield,
@@ -14,7 +16,9 @@ import {
   Users,
 } from 'lucide-react'
 import {
+  ActiveCall,
   api,
+  CdrRecord,
   ConfigEnvelope,
   getToken,
   RevisionSummary,
@@ -25,7 +29,7 @@ import {
   TopologyMode,
 } from './api'
 
-type Tab = 'dashboard' | 'topology' | 'accounts' | 'security' | 'revisions'
+type Tab = 'dashboard' | 'calls' | 'topology' | 'accounts' | 'security' | 'revisions'
 
 export default function App() {
   const [authed, setAuthed] = useState<boolean>(Boolean(getToken()))
@@ -41,6 +45,8 @@ export default function App() {
   const [revisions, setRevisions] = useState<RevisionSummary[]>([])
   const [accounts, setAccounts] = useState<SipAccount[]>([])
   const [bans, setBans] = useState<SecurityBan[]>([])
+  const [calls, setCalls] = useState<ActiveCall[]>([])
+  const [cdrs, setCdrs] = useState<CdrRecord[]>([])
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
 
   // Topology preset form
@@ -65,12 +71,14 @@ export default function App() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [st, cfg, revs, accs, bn] = await Promise.all([
+      const [st, cfg, revs, accs, bn, cls, cdrList] = await Promise.all([
         api.status(),
         api.getConfig(),
         api.listRevisions(),
         api.listAccounts(),
         api.listBans(),
+        api.listCalls(),
+        api.listCdrs(),
       ])
       setStatus(st)
       setCfgEnv(cfg)
@@ -78,6 +86,8 @@ export default function App() {
       setRevisions(revs)
       setAccounts(accs)
       setBans(bn)
+      setCalls(cls)
+      setCdrs(cdrList)
     } catch (e) {
       if (e instanceof Error && e.message === 'UNAUTHORIZED') {
         setAuthed(false)
@@ -92,7 +102,8 @@ export default function App() {
     void loadAll()
     const timer = setInterval(() => {
       api.status().then(setStatus).catch(() => {})
-    }, 5000)
+      api.listCalls().then(setCalls).catch(() => {})
+    }, 3000)
     return () => clearInterval(timer)
   }, [authed, loadAll])
 
@@ -243,6 +254,7 @@ export default function App() {
 
   const navItems: Array<{ id: Tab; label: string; icon: typeof Activity }> = [
     { id: 'dashboard', label: '运行总览', icon: Activity },
+    { id: 'calls', label: '通话与话单', icon: PhoneCall },
     { id: 'topology', label: '拓扑与网络域', icon: Network },
     { id: 'accounts', label: 'SIP 注册账号', icon: Users },
     { id: 'security', label: '安全与封禁', icon: Shield },
@@ -400,6 +412,119 @@ export default function App() {
                         </td>
                       </tr>
                     ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'calls' && (
+          <div className="space-y-6">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xl font-bold">活跃通话监控 & 历史话单（CDR）</h2>
+              <button
+                onClick={() => void loadAll()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs hover:bg-slate-800 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> 刷新
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+              <h3 className="text-sm font-semibold mb-3">活跃 B2BUA 通话（{calls.length}）</h3>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-2 pr-3">主叫 → 被叫</th>
+                      <th className="py-2 pr-3">网络域桥接</th>
+                      <th className="py-2 pr-3">目标线路</th>
+                      <th className="py-2 pr-3">状态 / 媒体</th>
+                      <th className="py-2 pr-3">RTP 包数 (A / B)</th>
+                      <th className="py-2 pr-3">时长</th>
+                      <th className="py-2 text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70 font-mono">
+                    {calls.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-6 text-center text-slate-500 font-sans">
+                          当前无活跃通话
+                        </td>
+                      </tr>
+                    ) : (
+                      calls.map((c) => (
+                        <tr key={c.id}>
+                          <td className="py-2.5 pr-3 text-emerald-300">
+                            {c.caller} → {c.callee}
+                          </td>
+                          <td className="py-2.5 pr-3">
+                            {c.inbound_realm} → {c.outbound_realm}
+                          </td>
+                          <td className="py-2.5 pr-3">{c.peer}</td>
+                          <td className="py-2.5 pr-3">
+                            {c.state} / {c.media_mode}
+                          </td>
+                          <td className="py-2.5 pr-3">
+                            {c.media.leg_a_rx_packets} / {c.media.leg_b_rx_packets}
+                          </td>
+                          <td className="py-2.5 pr-3">{c.duration_secs}s</td>
+                          <td className="py-2.5 text-right">
+                            <button
+                              onClick={async () => {
+                                await api.hangupCall(c.id)
+                                notify('ok', '已下发强拆指令')
+                                void loadAll()
+                              }}
+                              className="inline-flex items-center gap-1 text-rose-400 hover:text-rose-300 cursor-pointer font-sans"
+                            >
+                              <PhoneOff className="w-3.5 h-3.5" /> 强拆
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+              <h3 className="text-sm font-semibold mb-3">近期话单（CDR）</h3>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-2 pr-3">主叫 → 被叫</th>
+                      <th className="py-2 pr-3">域路由</th>
+                      <th className="py-2 pr-3">通话时长</th>
+                      <th className="py-2 pr-3">挂断原因</th>
+                      <th className="py-2 pr-3">结束时间</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70 font-mono">
+                    {cdrs.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-6 text-center text-slate-500 font-sans">
+                          暂无历史话单
+                        </td>
+                      </tr>
+                    ) : (
+                      cdrs.map((r) => (
+                        <tr key={r.id}>
+                          <td className="py-2.5 pr-3 text-slate-200">
+                            {r.caller} → {r.callee}
+                          </td>
+                          <td className="py-2.5 pr-3">
+                            {r.inbound_realm} → {r.outbound_realm}
+                          </td>
+                          <td className="py-2.5 pr-3">{r.duration_secs}s</td>
+                          <td className="py-2.5 pr-3 text-amber-300">{r.hangup_cause}</td>
+                          <td className="py-2.5 pr-3 text-slate-400">{r.ended_at}</td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>
