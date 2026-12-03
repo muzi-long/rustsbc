@@ -211,6 +211,10 @@ pub struct PeerConfig {
     pub options_ping: bool,
     #[serde(default = "default_ping_interval")]
     pub ping_interval_secs: u64,
+    #[serde(default)]
+    pub auth_username: Option<String>,
+    #[serde(default)]
+    pub auth_password: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -402,6 +406,8 @@ impl RuntimeConfig {
                         max_calls: 1000,
                         options_ping: true,
                         ping_interval_secs: 30,
+                        auth_username: None,
+                        auth_password: None,
                         enabled: true,
                     }],
                     peer_groups: vec![PeerGroupConfig {

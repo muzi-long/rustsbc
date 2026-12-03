@@ -240,6 +240,8 @@ async fn end_to_end_b2bua_dual_realm_failover_rtp_and_cdr() {
                 max_calls: 100,
                 options_ping: false,
                 ping_interval_secs: 30,
+                auth_username: None,
+                auth_password: None,
                 enabled: true,
             },
             PeerConfig {
@@ -252,6 +254,8 @@ async fn end_to_end_b2bua_dual_realm_failover_rtp_and_cdr() {
                 max_calls: 100,
                 options_ping: false,
                 ping_interval_secs: 30,
+                auth_username: None,
+                auth_password: None,
                 enabled: true,
             },
         ],

@@ -108,6 +108,31 @@ export interface CdrRecord {
   hangup_cause: string
 }
 
+export interface OnlineRegistration {
+  id: string
+  username: string
+  realm: string
+  contact_uri: string
+  target_addr: string
+  user_agent: string
+  registered_at: string
+  expires_at: string
+  remaining_secs: number
+}
+
+export interface SipTraceEvent {
+  seq: number
+  timestamp: string
+  direction: string
+  realm: string
+  call_id: string
+  method_or_status: string
+  from_user: string
+  to_user: string
+  peer_addr: string
+  raw_message: string
+}
+
 const TOKEN_KEY = 'rustsbc_token'
 
 export function getToken(): string | null {
@@ -195,4 +220,8 @@ export const api = {
   listCalls: () => request<ActiveCall[]>('/calls'),
   hangupCall: (id: string) => request(`/calls/${id}/hangup`, { method: 'POST' }),
   listCdrs: () => request<CdrRecord[]>('/cdrs'),
+  listRegistrations: () => request<OnlineRegistration[]>('/registrations'),
+  kickRegistration: (id: string) => request(`/registrations/${id}`, { method: 'DELETE' }),
+  listTraces: (q = '') =>
+    request<SipTraceEvent[]>(`/traces?limit=150${q ? `&q=${encodeURIComponent(q)}` : ''}`),
 }

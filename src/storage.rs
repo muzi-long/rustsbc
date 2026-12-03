@@ -427,6 +427,48 @@ impl Storage {
         Ok(n > 0)
     }
 
+    /// 鉴权查找启用中的 SIP 账号：优先精确匹配 (username, realm)，若客户端将服务器 IP 作为 realm 则按 username 回落匹配。
+    pub fn find_enabled_account(&self, username: &str, realm: &str) -> Result<Option<SipAccount>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SipAccount> {
+            let enabled: i64 = r.get(6)?;
+            Ok(SipAccount {
+                id: r.get(0)?,
+                username: r.get(1)?,
+                realm: r.get(2)?,
+                password: r.get(3)?,
+                display_name: r.get(4)?,
+                max_contacts: r.get::<_, i64>(5)? as u32,
+                enabled: enabled != 0,
+                created_at: r.get(7)?,
+            })
+        };
+        let exact = conn
+            .query_row(
+                "SELECT id, username, realm, password, display_name, max_contacts, enabled, created_at
+                 FROM sip_accounts
+                 WHERE username = ?1 AND realm = ?2 AND enabled = 1
+                 LIMIT 1",
+                params![username, realm],
+                map_row,
+            )
+            .optional()?;
+        if exact.is_some() {
+            return Ok(exact);
+        }
+        let fallback = conn
+            .query_row(
+                "SELECT id, username, realm, password, display_name, max_contacts, enabled, created_at
+                 FROM sip_accounts
+                 WHERE username = ?1 AND enabled = 1
+                 LIMIT 1",
+                params![username],
+                map_row,
+            )
+            .optional()?;
+        Ok(fallback)
+    }
+
     pub fn list_bans(&self) -> Result<Vec<SecurityBan>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let mut stmt = conn.prepare(

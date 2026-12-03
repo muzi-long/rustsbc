@@ -9,7 +9,9 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{RuntimeConfig, SharedConfig};
 use crate::guard::EdgeGuard;
 use crate::media::rtp::{MediaBridge, MediaStats};
+use crate::sip::registrar::LocationStore;
 use crate::storage::Storage;
+use crate::trace::SipTraceBuffer;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimeMetrics {
@@ -69,6 +71,8 @@ pub struct AppState {
     pub config: SharedConfig,
     pub storage: Arc<Storage>,
     pub guard: Arc<EdgeGuard>,
+    pub locations: Arc<LocationStore>,
+    pub traces: Arc<SipTraceBuffer>,
     pub jwt_secret: String,
     pub started_at: DateTime<Utc>,
     pub active_revision: AtomicI64,
@@ -95,6 +99,8 @@ impl AppState {
             config: SharedConfig::new(initial_config),
             storage,
             guard,
+            locations: Arc::new(LocationStore::new()),
+            traces: Arc::new(SipTraceBuffer::new()),
             jwt_secret,
             started_at: Utc::now(),
             active_revision: AtomicI64::new(active_revision),

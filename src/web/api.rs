@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
@@ -35,6 +35,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/calls/{id}/hangup", post(hangup_call))
         .route("/cdrs", get(list_cdrs))
         .route("/registrations", get(list_registrations))
+        .route("/registrations/{id}", delete(kick_registration))
+        .route("/traces", get(list_traces))
 }
 
 #[derive(Serialize)]
@@ -366,7 +368,45 @@ async fn list_cdrs(
     Ok(Json(rows))
 }
 
-async fn list_registrations(_claims: Claims) -> impl IntoResponse {
-    // M2 接入 Registrar LocationStore 后返回在线终端列表
-    Json(serde_json::json!([]))
+async fn list_registrations(
+    _claims: Claims,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    Json(state.locations.list_all())
+}
+
+async fn kick_registration(
+    _claims: Claims,
+    Path(id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let (removed, total) = state.locations.kick(&id);
+    state
+        .active_registrations
+        .store(total as u64, Ordering::Relaxed);
+    if !removed {
+        return Err(err_resp(StatusCode::NOT_FOUND, "在线终端不存在"));
+    }
+    Ok(Json(serde_json::json!({ "kicked": true, "id": id })))
+}
+
+#[derive(Deserialize)]
+struct TraceQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default = "default_trace_limit")]
+    limit: usize,
+}
+
+fn default_trace_limit() -> usize {
+    100
+}
+
+async fn list_traces(
+    _claims: Claims,
+    Query(query): Query<TraceQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let limit = query.limit.clamp(1, 500);
+    Json(state.traces.query(query.q.as_deref(), limit))
 }

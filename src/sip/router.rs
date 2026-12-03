@@ -15,6 +15,8 @@ pub struct ResolvedCandidate {
     pub target: String,
     pub media_mode: MediaMode,
     pub failover_on_5xx: bool,
+    pub auth_username: Option<String>,
+    pub auth_password: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +108,8 @@ impl RoutingEngine {
                         target: peer.target.clone(),
                         media_mode: route.media_mode,
                         failover_on_5xx: false,
+                        auth_username: peer.auth_username.clone(),
+                        auth_password: peer.auth_password.clone(),
                     }])
                 }
                 RouteTarget::PeerGroup { name } => {
@@ -139,6 +143,8 @@ impl RoutingEngine {
                             target: peer.target.clone(),
                             media_mode: route.media_mode,
                             failover_on_5xx: group.failover_on_5xx,
+                            auth_username: peer.auth_username.clone(),
+                            auth_password: peer.auth_password.clone(),
                         })
                         .collect();
                     RoutePlan::Candidates(candidates)
@@ -191,6 +197,8 @@ mod tests {
             max_calls: 500,
             options_ping: true,
             ping_interval_secs: 30,
+            auth_username: None,
+            auth_password: None,
             enabled: true,
         });
         cfg.peer_groups = vec![PeerGroupConfig {

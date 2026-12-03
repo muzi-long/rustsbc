@@ -1,4 +1,5 @@
 pub mod b2bua;
+pub mod registrar;
 pub mod router;
 
 use std::collections::HashMap;
@@ -182,7 +183,17 @@ impl SbcEngine {
         let shutdown_state = state.clone();
         let token = shutdown.clone();
         tokio::spawn(async move {
-            token.cancelled().await;
+            let mut prune_tick = tokio::time::interval(std::time::Duration::from_secs(10));
+            prune_tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = token.cancelled() => break,
+                    _ = prune_tick.tick() => {
+                        let remaining = shutdown_state.locations.prune_expired();
+                        shutdown_state.active_registrations.store(remaining as u64, Ordering::Relaxed);
+                    }
+                }
+            }
             info!("shutting down SIP realms and active calls");
             shutdown_state.hangup_all_calls();
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -218,7 +229,43 @@ async fn incoming_loop(
             .is_some();
 
         let cfg = ctx.state.config.load();
-        let src_ip = extract_source_ip(&tx.original);
+        let src_addr = extract_source_addr(&tx.original);
+        let src_ip = src_addr.map(|a| a.ip());
+
+        // 记录入局 SIP 信令追踪（OPTIONS 跳过避免刷屏）
+        if method != Method::Options {
+            let call_id = tx
+                .original
+                .call_id_header()
+                .map(|c| c.value().to_string())
+                .unwrap_or_default();
+            let from_u = tx
+                .original
+                .from_header()
+                .ok()
+                .and_then(|h| h.uri().ok())
+                .and_then(|u| u.user().map(ToString::to_string))
+                .unwrap_or_default();
+            let to_u = tx
+                .original
+                .to_header()
+                .ok()
+                .and_then(|h| h.uri().ok())
+                .and_then(|u| u.user().map(ToString::to_string))
+                .unwrap_or_default();
+            ctx.state.traces.record(
+                "in",
+                &realm.name,
+                &call_id,
+                &method.to_string(),
+                &from_u,
+                &to_u,
+                &src_addr
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| "unknown".into()),
+                tx.original.to_string(),
+            );
+        }
 
         // 1. 入口边界安全护卫（非对话内请求，命中即静默丢弃）
         if !in_dialog
@@ -254,7 +301,17 @@ async fn incoming_loop(
             continue;
         }
 
-        // 3. 新呼入 INVITE -> 启动 B2BUA 双腿会话
+        // 3. SIP REGISTER -> 内置 Registrar（Digest 鉴权 + NAT Location 绑定）
+        if method == Method::Register && !in_dialog {
+            let st = ctx.state.clone();
+            let rname = realm.name.clone();
+            tokio::spawn(async move {
+                registrar::handle_register(st, cfg, rname, src_addr, tx).await;
+            });
+            continue;
+        }
+
+        // 4. 新呼入 INVITE -> 启动 B2BUA 双腿会话
         if method == Method::Invite && !in_dialog {
             b2bua::handle_inbound_invite(ctx.clone(), realm.clone(), cfg, src_ip, tx).await;
             continue;
@@ -285,11 +342,12 @@ async fn incoming_loop(
     }
 }
 
-fn extract_source_ip(req: &rsipstack::sip::Request) -> Option<IpAddr> {
+fn extract_source_addr(req: &rsipstack::sip::Request) -> Option<SocketAddr> {
     let via = req.via_header().ok()?;
     let (_, hp) = SipConnection::parse_target_from_via(via).ok()?;
+    let port = hp.port.map(u16::from).unwrap_or(5060);
     match hp.host {
-        rsipstack::sip::Host::IpAddr(ip) => Some(ip),
+        rsipstack::sip::Host::IpAddr(ip) => Some(SocketAddr::new(ip, port)),
         _ => None,
     }
 }

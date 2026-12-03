@@ -9,6 +9,7 @@ import {
   PhoneCall,
   PhoneOff,
   PlayCircle,
+  Radio,
   RefreshCw,
   Shield,
   Sliders,
@@ -21,15 +22,17 @@ import {
   CdrRecord,
   ConfigEnvelope,
   getToken,
+  OnlineRegistration,
   RevisionSummary,
   SecurityBan,
   setToken,
   SipAccount,
+  SipTraceEvent,
   SystemStatus,
   TopologyMode,
 } from './api'
 
-type Tab = 'dashboard' | 'calls' | 'topology' | 'accounts' | 'security' | 'revisions'
+type Tab = 'dashboard' | 'calls' | 'topology' | 'accounts' | 'traces' | 'security' | 'revisions'
 
 export default function App() {
   const [authed, setAuthed] = useState<boolean>(Boolean(getToken()))
@@ -47,6 +50,10 @@ export default function App() {
   const [bans, setBans] = useState<SecurityBan[]>([])
   const [calls, setCalls] = useState<ActiveCall[]>([])
   const [cdrs, setCdrs] = useState<CdrRecord[]>([])
+  const [regs, setRegs] = useState<OnlineRegistration[]>([])
+  const [traces, setTraces] = useState<SipTraceEvent[]>([])
+  const [traceFilter, setTraceFilter] = useState('')
+  const [selectedTrace, setSelectedTrace] = useState<SipTraceEvent | null>(null)
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
 
   // Topology preset form
@@ -71,7 +78,7 @@ export default function App() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [st, cfg, revs, accs, bn, cls, cdrList] = await Promise.all([
+      const [st, cfg, revs, accs, bn, cls, cdrList, regList, trList] = await Promise.all([
         api.status(),
         api.getConfig(),
         api.listRevisions(),
@@ -79,6 +86,8 @@ export default function App() {
         api.listBans(),
         api.listCalls(),
         api.listCdrs(),
+        api.listRegistrations(),
+        api.listTraces(traceFilter),
       ])
       setStatus(st)
       setCfgEnv(cfg)
@@ -88,6 +97,8 @@ export default function App() {
       setBans(bn)
       setCalls(cls)
       setCdrs(cdrList)
+      setRegs(regList)
+      setTraces(trList)
     } catch (e) {
       if (e instanceof Error && e.message === 'UNAUTHORIZED') {
         setAuthed(false)
@@ -103,6 +114,7 @@ export default function App() {
     const timer = setInterval(() => {
       api.status().then(setStatus).catch(() => {})
       api.listCalls().then(setCalls).catch(() => {})
+      api.listRegistrations().then(setRegs).catch(() => {})
     }, 3000)
     return () => clearInterval(timer)
   }, [authed, loadAll])
@@ -256,7 +268,8 @@ export default function App() {
     { id: 'dashboard', label: '运行总览', icon: Activity },
     { id: 'calls', label: '通话与话单', icon: PhoneCall },
     { id: 'topology', label: '拓扑与网络域', icon: Network },
-    { id: 'accounts', label: 'SIP 注册账号', icon: Users },
+    { id: 'accounts', label: '注册中心', icon: Users },
+    { id: 'traces', label: 'SIP 信令追踪', icon: Radio },
     { id: 'security', label: '安全与封禁', icon: Shield },
     { id: 'revisions', label: '版本与回滚', icon: History },
   ]
@@ -676,6 +689,56 @@ export default function App() {
             </form>
 
             <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+              <h3 className="text-sm font-semibold mb-3">在线注册终端（{regs.length}）</h3>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-2 pr-3">用户名</th>
+                      <th className="py-2 pr-3">Realm</th>
+                      <th className="py-2 pr-3">真实 NAT 地址</th>
+                      <th className="py-2 pr-3">User-Agent</th>
+                      <th className="py-2 pr-3">剩余有效期</th>
+                      <th className="py-2 text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70 font-mono">
+                    {regs.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-6 text-center text-slate-500 font-sans">
+                          当前无在线注册终端
+                        </td>
+                      </tr>
+                    ) : (
+                      regs.map((r) => (
+                        <tr key={r.id}>
+                          <td className="py-2.5 pr-3 text-emerald-300">{r.username}</td>
+                          <td className="py-2.5 pr-3">{r.realm}</td>
+                          <td className="py-2.5 pr-3">{r.target_addr}</td>
+                          <td className="py-2.5 pr-3 font-sans text-slate-300">{r.user_agent || '-'}</td>
+                          <td className="py-2.5 pr-3">{r.remaining_secs}s</td>
+                          <td className="py-2.5 text-right">
+                            <button
+                              onClick={async () => {
+                                await api.kickRegistration(r.id)
+                                notify('ok', `已踢下线 ${r.username}`)
+                                void loadAll()
+                              }}
+                              className="text-rose-400 hover:text-rose-300 cursor-pointer font-sans"
+                            >
+                              踢下线
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+              <h3 className="text-sm font-semibold mb-3">本地鉴权账号列表（{accounts.length}）</h3>
               <table className="w-full text-left text-xs">
                 <thead className="text-slate-400 border-b border-slate-800">
                   <tr>
@@ -723,6 +786,95 @@ export default function App() {
           </div>
         )}
 
+        {tab === 'traces' && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-xl font-bold">内置 SIP 信令追踪（近期 500 条）</h2>
+              <div className="flex items-center gap-2">
+                <input
+                  value={traceFilter}
+                  onChange={(e) => setTraceFilter(e.target.value)}
+                  placeholder="按 Call-ID / 号码 / 方法筛选"
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs w-64"
+                />
+                <button
+                  onClick={async () => {
+                    const list = await api.listTraces(traceFilter)
+                    setTraces(list)
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" /> 查询
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
+              <div className="lg:col-span-3 rounded-xl border border-slate-800 bg-slate-900/70 p-4 overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-2 pr-2">方向</th>
+                      <th className="py-2 pr-2">方法/状态</th>
+                      <th className="py-2 pr-2">域</th>
+                      <th className="py-2 pr-2">主叫 → 被叫</th>
+                      <th className="py-2 pr-2">对端地址</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70 font-mono">
+                    {traces.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-8 text-center text-slate-500 font-sans">
+                          暂无信令记录
+                        </td>
+                      </tr>
+                    ) : (
+                      traces.map((t) => (
+                        <tr
+                          key={t.seq}
+                          onClick={() => setSelectedTrace(t)}
+                          className={`cursor-pointer hover:bg-slate-800/60 ${
+                            selectedTrace?.seq === t.seq ? 'bg-slate-800/80' : ''
+                          }`}
+                        >
+                          <td className="py-2 pr-2">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] uppercase ${
+                                t.direction === 'in'
+                                  ? 'bg-sky-500/20 text-sky-300'
+                                  : 'bg-emerald-500/20 text-emerald-300'
+                              }`}
+                            >
+                              {t.direction}
+                            </span>
+                          </td>
+                          <td className="py-2 pr-2 text-amber-300">{t.method_or_status}</td>
+                          <td className="py-2 pr-2">{t.realm}</td>
+                          <td className="py-2 pr-2">
+                            {t.from_user} → {t.to_user}
+                          </td>
+                          <td className="py-2 pr-2 text-slate-400">{t.peer_addr}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-2">
+                <div className="text-xs font-semibold text-slate-300">
+                  报文详情 {selectedTrace ? `#${selectedTrace.seq} (${selectedTrace.call_id})` : ''}
+                </div>
+                <pre className="rounded-lg bg-slate-950 border border-slate-800 p-3 text-[11px] font-mono text-slate-300 overflow-auto max-h-[460px] whitespace-pre-wrap break-all">
+                  {selectedTrace
+                    ? `${selectedTrace.timestamp}\n${selectedTrace.direction.toUpperCase()} [${selectedTrace.realm}] ${selectedTrace.peer_addr}\n\n${selectedTrace.raw_message}`
+                    : '点击左侧任意一条 SIP 信令查看完整报文与 SDP 原文'}
+                </pre>
+              </div>
+            </div>
+          </div>
+        )}
+
         {tab === 'security' && (
           <div className="space-y-6">
             <h2 className="text-xl font-bold">边界安全与 IP 封禁</h2>
@@ -758,6 +910,56 @@ export default function App() {
             </form>
 
             <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+              <h3 className="text-sm font-semibold mb-3">在线注册终端（{regs.length}）</h3>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-2 pr-3">用户名</th>
+                      <th className="py-2 pr-3">Realm</th>
+                      <th className="py-2 pr-3">真实 NAT 地址</th>
+                      <th className="py-2 pr-3">User-Agent</th>
+                      <th className="py-2 pr-3">剩余有效期</th>
+                      <th className="py-2 text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70 font-mono">
+                    {regs.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-6 text-center text-slate-500 font-sans">
+                          当前无在线注册终端
+                        </td>
+                      </tr>
+                    ) : (
+                      regs.map((r) => (
+                        <tr key={r.id}>
+                          <td className="py-2.5 pr-3 text-emerald-300">{r.username}</td>
+                          <td className="py-2.5 pr-3">{r.realm}</td>
+                          <td className="py-2.5 pr-3">{r.target_addr}</td>
+                          <td className="py-2.5 pr-3 font-sans text-slate-300">{r.user_agent || '-'}</td>
+                          <td className="py-2.5 pr-3">{r.remaining_secs}s</td>
+                          <td className="py-2.5 text-right">
+                            <button
+                              onClick={async () => {
+                                await api.kickRegistration(r.id)
+                                notify('ok', `已踢下线 ${r.username}`)
+                                void loadAll()
+                              }}
+                              className="text-rose-400 hover:text-rose-300 cursor-pointer font-sans"
+                            >
+                              踢下线
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+              <h3 className="text-sm font-semibold mb-3">本地鉴权账号列表（{accounts.length}）</h3>
               <table className="w-full text-left text-xs">
                 <thead className="text-slate-400 border-b border-slate-800">
                   <tr>
@@ -805,6 +1007,56 @@ export default function App() {
           <div className="space-y-4">
             <h2 className="text-xl font-bold">配置历史版本与一键回滚</h2>
             <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+              <h3 className="text-sm font-semibold mb-3">在线注册终端（{regs.length}）</h3>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-2 pr-3">用户名</th>
+                      <th className="py-2 pr-3">Realm</th>
+                      <th className="py-2 pr-3">真实 NAT 地址</th>
+                      <th className="py-2 pr-3">User-Agent</th>
+                      <th className="py-2 pr-3">剩余有效期</th>
+                      <th className="py-2 text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70 font-mono">
+                    {regs.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-6 text-center text-slate-500 font-sans">
+                          当前无在线注册终端
+                        </td>
+                      </tr>
+                    ) : (
+                      regs.map((r) => (
+                        <tr key={r.id}>
+                          <td className="py-2.5 pr-3 text-emerald-300">{r.username}</td>
+                          <td className="py-2.5 pr-3">{r.realm}</td>
+                          <td className="py-2.5 pr-3">{r.target_addr}</td>
+                          <td className="py-2.5 pr-3 font-sans text-slate-300">{r.user_agent || '-'}</td>
+                          <td className="py-2.5 pr-3">{r.remaining_secs}s</td>
+                          <td className="py-2.5 text-right">
+                            <button
+                              onClick={async () => {
+                                await api.kickRegistration(r.id)
+                                notify('ok', `已踢下线 ${r.username}`)
+                                void loadAll()
+                              }}
+                              className="text-rose-400 hover:text-rose-300 cursor-pointer font-sans"
+                            >
+                              踢下线
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+              <h3 className="text-sm font-semibold mb-3">本地鉴权账号列表（{accounts.length}）</h3>
               <table className="w-full text-left text-xs">
                 <thead className="text-slate-400 border-b border-slate-800">
                   <tr>

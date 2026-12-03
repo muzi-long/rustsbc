@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use rsipstack::dialog::DialogId;
+use rsipstack::dialog::authenticate::Credential;
 use rsipstack::dialog::dialog::{Dialog, DialogState, DialogStateReceiver, TerminatedReason};
 use rsipstack::dialog::invitation::InviteOption;
 use rsipstack::dialog::invite_dialog::InviteDialog;
@@ -62,12 +63,31 @@ pub async fn handle_inbound_invite(
 
     let candidates = match plan {
         RoutePlan::Candidates(list) if !list.is_empty() => list,
-        RoutePlan::Registrar { .. } => {
-            info!(%call_id_a, %caller, %callee, "route matched registrar (not registered in M1) -> 404");
-            tokio::spawn(async move {
-                tx.reply(StatusCode::NotFound).await.ok();
-            });
-            return;
+        RoutePlan::Registrar {
+            route_name,
+            media_mode,
+        } => {
+            let bindings = ctx.state.locations.lookup(&callee);
+            if bindings.is_empty() {
+                info!(%call_id_a, %caller, %callee, "callee not registered -> 404");
+                tokio::spawn(async move {
+                    tx.reply(StatusCode::NotFound).await.ok();
+                });
+                return;
+            }
+            bindings
+                .into_iter()
+                .map(|b| ResolvedCandidate {
+                    route_name: route_name.clone(),
+                    peer_name: format!("reg:{}", b.username),
+                    outbound_realm: b.realm,
+                    target: b.target_addr.to_string(),
+                    media_mode,
+                    failover_on_5xx: true,
+                    auth_username: None,
+                    auth_password: None,
+                })
+                .collect()
         }
         RoutePlan::Webhook { .. } => {
             info!(%call_id_a, %caller, %callee, "webhook routing not enabled yet -> 501");
@@ -298,14 +318,36 @@ async fn run_b2bua_session(
             Err(_) => caller_uri.clone(),
         };
 
+        let credential = match (&cand.auth_username, &cand.auth_password) {
+            (Some(u), Some(p)) if !u.is_empty() => Some(Credential {
+                username: u.clone(),
+                password: p.clone(),
+                realm: None,
+                auth_username: None,
+            }),
+            _ => None,
+        };
+
         let invite_opt = InviteOption {
             caller: caller_uri,
             callee: callee_uri,
             contact: contact_uri,
             content_type: b_offer_sdp.as_ref().map(|_| "application/sdp".to_string()),
             offer: b_offer_sdp.as_ref().map(|s| s.as_bytes().to_vec()),
+            credential,
             ..Default::default()
         };
+
+        ctx.state.traces.record(
+            "out",
+            &outbound_realm.name,
+            &session_id,
+            "INVITE",
+            &caller,
+            &callee,
+            &cand.target,
+            b_offer_sdp.clone().unwrap_or_default(),
+        );
 
         let (leg_b_tx, mut leg_b_rx) = outbound_realm.dialog_layer.new_dialog_state_channel();
         let dl_b = outbound_realm.dialog_layer.clone();
@@ -411,6 +453,16 @@ async fn run_b2bua_session(
 
         let code = u16::from(resp.status_code.clone());
         last_status = resp.status_code.clone();
+        ctx.state.traces.record(
+            "in",
+            &outbound_realm.name,
+            &session_id,
+            &format!("{code} {}", resp.status_code),
+            &caller,
+            &callee,
+            &cand.target,
+            String::from_utf8_lossy(&resp.body).into_owned(),
+        );
 
         if code != 200 {
             outbound_realm.dialog_layer.remove_dialog(&leg_b.id());

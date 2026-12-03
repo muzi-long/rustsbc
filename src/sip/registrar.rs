@@ -1,0 +1,504 @@
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use rsipstack::dialog::authenticate::verify_digest;
+use rsipstack::sip::prelude::{HeadersExt, ToTypedHeader};
+use rsipstack::sip::{Header, Method, StatusCode};
+use rsipstack::transaction::transaction::Transaction;
+use serde::Serialize;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::config::RuntimeConfig;
+use crate::state::AppState;
+use crate::storage::random_token;
+
+const NONCE_TTL: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone)]
+pub struct LocationBinding {
+    pub id: String,
+    pub username: String,
+    pub realm: String,
+    pub contact_uri: String,
+    /// NAT 感知的真实可达地址（优先使用传输层源 SocketAddr）
+    pub target_addr: SocketAddr,
+    pub user_agent: String,
+    pub registered_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RegistrationSnapshot {
+    pub id: String,
+    pub username: String,
+    pub realm: String,
+    pub contact_uri: String,
+    pub target_addr: String,
+    pub user_agent: String,
+    pub registered_at: String,
+    pub expires_at: String,
+    pub remaining_secs: i64,
+}
+
+#[derive(Default)]
+pub struct LocationStore {
+    bindings: Mutex<HashMap<String, Vec<LocationBinding>>>,
+    nonces: Mutex<HashMap<String, Instant>>,
+    auth_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+}
+
+impl LocationStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn issue_nonce(&self) -> String {
+        let nonce = random_token(16);
+        let now = Instant::now();
+        let mut map = self.nonces.lock().expect("nonce lock");
+        if map.len() > 8192 {
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < NONCE_TTL);
+        }
+        map.insert(nonce.clone(), now);
+        nonce
+    }
+
+    pub fn validate_nonce(&self, nonce: &str) -> bool {
+        let now = Instant::now();
+        let map = self.nonces.lock().expect("nonce lock");
+        map.get(nonce)
+            .is_some_and(|ts| now.saturating_duration_since(*ts) < NONCE_TTL)
+    }
+
+    pub fn record_auth_failure(&self, ip: IpAddr) -> u32 {
+        let now = Instant::now();
+        let mut map = self.auth_failures.lock().expect("auth fail lock");
+        let entry = map.entry(ip).or_insert((0, now));
+        if now.saturating_duration_since(entry.1) > Duration::from_secs(300) {
+            *entry = (1, now);
+        } else {
+            entry.0 += 1;
+            entry.1 = now;
+        }
+        entry.0
+    }
+
+    pub fn clear_auth_failures(&self, ip: IpAddr) {
+        self.auth_failures
+            .lock()
+            .expect("auth fail lock")
+            .remove(&ip);
+    }
+
+    pub fn upsert(&self, binding: LocationBinding, max_contacts: u32) -> usize {
+        let now = Utc::now();
+        let mut map = self.bindings.lock().expect("location lock");
+        let list = map.entry(binding.username.clone()).or_default();
+        list.retain(|b| b.expires_at > now);
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|b| b.contact_uri == binding.contact_uri || b.target_addr == binding.target_addr)
+        {
+            *existing = binding;
+        } else {
+            list.push(binding);
+            let max = max_contacts.max(1) as usize;
+            while list.len() > max {
+                list.remove(0);
+            }
+        }
+        map.values().map(Vec::len).sum()
+    }
+
+    pub fn unregister(
+        &self,
+        username: &str,
+        contact_uri: Option<&str>,
+        target_addr: Option<SocketAddr>,
+    ) -> usize {
+        let mut map = self.bindings.lock().expect("location lock");
+        if let Some(list) = map.get_mut(username) {
+            match contact_uri {
+                Some(uri) if uri.trim() != "*" => list.retain(|b| {
+                    b.contact_uri != uri && target_addr.is_none_or(|addr| b.target_addr != addr)
+                }),
+                _ => list.clear(),
+            }
+            if list.is_empty() {
+                map.remove(username);
+            }
+        }
+        map.values().map(Vec::len).sum()
+    }
+
+    pub fn lookup(&self, username: &str) -> Vec<LocationBinding> {
+        let now = Utc::now();
+        let mut map = self.bindings.lock().expect("location lock");
+        let Some(list) = map.get_mut(username) else {
+            return Vec::new();
+        };
+        list.retain(|b| b.expires_at > now);
+        let out = list.clone();
+        if list.is_empty() {
+            map.remove(username);
+        }
+        out
+    }
+
+    pub fn kick(&self, binding_id: &str) -> (bool, usize) {
+        let mut map = self.bindings.lock().expect("location lock");
+        let mut removed = false;
+        map.retain(|_, list| {
+            let before = list.len();
+            list.retain(|b| b.id != binding_id);
+            if list.len() != before {
+                removed = true;
+            }
+            !list.is_empty()
+        });
+        let total = map.values().map(Vec::len).sum();
+        (removed, total)
+    }
+
+    pub fn prune_expired(&self) -> usize {
+        let now = Utc::now();
+        let mut map = self.bindings.lock().expect("location lock");
+        map.retain(|_, list| {
+            list.retain(|b| b.expires_at > now);
+            !list.is_empty()
+        });
+        map.values().map(Vec::len).sum()
+    }
+
+    pub fn list_all(&self) -> Vec<RegistrationSnapshot> {
+        let now = Utc::now();
+        let mut map = self.bindings.lock().expect("location lock");
+        let mut out = Vec::new();
+        map.retain(|_, list| {
+            list.retain(|b| b.expires_at > now);
+            for b in list.iter() {
+                out.push(RegistrationSnapshot {
+                    id: b.id.clone(),
+                    username: b.username.clone(),
+                    realm: b.realm.clone(),
+                    contact_uri: b.contact_uri.clone(),
+                    target_addr: b.target_addr.to_string(),
+                    user_agent: b.user_agent.clone(),
+                    registered_at: b.registered_at.to_rfc3339(),
+                    expires_at: b.expires_at.to_rfc3339(),
+                    remaining_secs: (b.expires_at - now).num_seconds().max(0),
+                });
+            }
+            !list.is_empty()
+        });
+        out.sort_by(|a, b| a.username.cmp(&b.username));
+        out
+    }
+}
+
+/// 处理入局 SIP REGISTER：RFC 3261 Digest 鉴权、暴力破解自动封禁、NAT 源地址绑定与 Location 维护。
+pub async fn handle_register(
+    state: Arc<AppState>,
+    cfg: Arc<RuntimeConfig>,
+    realm_name: String,
+    src_addr: Option<SocketAddr>,
+    mut tx: Transaction,
+) {
+    if !cfg.registrar.enabled {
+        let _ = tx.reply(StatusCode::MethodNotAllowed).await;
+        return;
+    }
+
+    let aor_user = tx
+        .original
+        .to_header()
+        .ok()
+        .and_then(|h| h.uri().ok())
+        .and_then(|u| u.user().map(ToString::to_string))
+        .unwrap_or_default();
+    if aor_user.is_empty() {
+        let _ = tx.reply(StatusCode::BadRequest).await;
+        return;
+    }
+
+    // 1. 提取 Authorization 头；缺失或 nonce 过期则回 401 Challenge
+    let auth_header = tx.original.headers.iter().find_map(|h| match h {
+        Header::Authorization(a) => Some(a.clone()),
+        _ => None,
+    });
+
+    let Some(raw_auth) = auth_header else {
+        send_challenge(&state, &realm_name, &mut tx).await;
+        return;
+    };
+
+    let raw_auth_val = raw_auth.value().to_string();
+    let Ok(typed_auth) = rsipstack::sip::typed::Authorization::parse(&raw_auth_val) else {
+        send_challenge(&state, &realm_name, &mut tx).await;
+        return;
+    };
+
+    if !state.locations.validate_nonce(&typed_auth.nonce) {
+        send_challenge(&state, &realm_name, &mut tx).await;
+        return;
+    }
+
+    // 2. 查 SQLite 本地账号并校验 Digest
+    let account = match state
+        .storage
+        .find_enabled_account(&typed_auth.username, &realm_name)
+    {
+        Ok(Some(acc)) => acc,
+        Ok(None) => {
+            on_auth_failed(
+                &state,
+                &cfg,
+                src_addr,
+                &typed_auth.username,
+                "account_not_found",
+            );
+            let _ = tx.reply(StatusCode::Forbidden).await;
+            return;
+        }
+        Err(e) => {
+            warn!(error = %e, "query sip_accounts failed");
+            let _ = tx.reply(StatusCode::ServerInternalError).await;
+            return;
+        }
+    };
+
+    if !verify_digest(
+        &typed_auth,
+        &account.password,
+        &Method::Register,
+        &raw_auth_val,
+    ) {
+        on_auth_failed(&state, &cfg, src_addr, &typed_auth.username, "bad_digest");
+        let _ = tx.reply(StatusCode::Forbidden).await;
+        return;
+    }
+
+    if let Some(addr) = src_addr {
+        state.locations.clear_auth_failures(addr.ip());
+    }
+
+    // 3. 计算有效 Expires 与 Contact
+    let requested_expires = extract_expires(&tx.original).unwrap_or(cfg.registrar.default_expires);
+    let contact_raw = tx
+        .original
+        .contact_header()
+        .ok()
+        .map(|c| c.value().trim().to_string());
+    let contact_uri_opt = tx
+        .original
+        .contact_header()
+        .ok()
+        .and_then(|c| c.typed().ok())
+        .map(|c| c.uri.to_string());
+
+    if requested_expires == 0 {
+        let unregister_key = if contact_raw.as_deref() == Some("*") {
+            Some("*")
+        } else {
+            contact_uri_opt.as_deref()
+        };
+        let total = state
+            .locations
+            .unregister(&account.username, unregister_key, src_addr);
+        state
+            .active_registrations
+            .store(total as u64, Ordering::Relaxed);
+        info!(
+            realm = %realm_name,
+            user = %account.username,
+            "SIP user unregistered"
+        );
+        let _ = tx
+            .reply_with(StatusCode::OK, vec![Header::Expires(0.into())], None)
+            .await;
+        return;
+    }
+
+    let granted = requested_expires
+        .max(cfg.registrar.min_expires)
+        .min(cfg.registrar.max_expires);
+
+    let Some(target_addr) = src_addr.or_else(|| extract_contact_socket_addr(&tx.original)) else {
+        let _ = tx.reply(StatusCode::BadRequest).await;
+        return;
+    };
+
+    let contact_uri =
+        contact_uri_opt.unwrap_or_else(|| format!("sip:{}@{target_addr}", account.username));
+
+    let user_agent = tx
+        .original
+        .headers
+        .iter()
+        .find_map(|h| match h {
+            Header::UserAgent(ua) => Some(ua.value().to_string()),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let now = Utc::now();
+    let binding = LocationBinding {
+        id: Uuid::new_v4().to_string(),
+        username: account.username.clone(),
+        realm: realm_name.clone(),
+        contact_uri: contact_uri.clone(),
+        target_addr,
+        user_agent,
+        registered_at: now,
+        expires_at: now + chrono::Duration::seconds(granted as i64),
+    };
+
+    let total = state.locations.upsert(binding, account.max_contacts);
+    state
+        .active_registrations
+        .store(total as u64, Ordering::Relaxed);
+
+    info!(
+        realm = %realm_name,
+        user = %account.username,
+        %target_addr,
+        expires = granted,
+        "SIP user registered"
+    );
+
+    let reply_contact = format!("<{contact_uri}>;expires={granted}");
+    let _ = tx
+        .reply_with(
+            StatusCode::OK,
+            vec![
+                Header::Contact(reply_contact.into()),
+                Header::Expires(granted.into()),
+            ],
+            None,
+        )
+        .await;
+}
+
+async fn send_challenge(state: &AppState, realm_name: &str, tx: &mut Transaction) {
+    let nonce = state.locations.issue_nonce();
+    let challenge =
+        format!(r#"Digest realm="{realm_name}", nonce="{nonce}", qop="auth", algorithm=MD5"#);
+    let _ = tx
+        .reply_with(
+            StatusCode::Unauthorized,
+            vec![Header::WwwAuthenticate(challenge.into())],
+            None,
+        )
+        .await;
+}
+
+fn on_auth_failed(
+    state: &AppState,
+    cfg: &RuntimeConfig,
+    src_addr: Option<SocketAddr>,
+    username: &str,
+    reason: &str,
+) {
+    warn!(%username, %reason, src = ?src_addr, "SIP REGISTER auth failed");
+    if let Some(addr) = src_addr
+        && cfg.security.enable_guard
+        && cfg.security.max_register_fail_before_ban > 0
+    {
+        let fails = state.locations.record_auth_failure(addr.ip());
+        if fails >= cfg.security.max_register_fail_before_ban {
+            warn!(
+                ip = %addr.ip(),
+                fails,
+                ban_secs = cfg.security.auto_ban_secs,
+                "auto-banning IP due to repeated REGISTER auth failures"
+            );
+            let _ = state.storage.add_ban(
+                &addr.ip().to_string(),
+                &format!("REGISTER 鉴权连续失败 {fails} 次"),
+                Some(cfg.security.auto_ban_secs),
+            );
+            state.sync_bans_from_storage();
+            state.locations.clear_auth_failures(addr.ip());
+        }
+    }
+}
+
+fn extract_expires(req: &rsipstack::sip::Request) -> Option<u32> {
+    // 优先检查 Contact 头中的 expires 参数
+    if let Ok(contact) = req.contact_header() {
+        let val = contact.value();
+        for part in val.split(';').skip(1) {
+            if let Some((k, v)) = part.trim().split_once('=')
+                && k.trim().eq_ignore_ascii_case("expires")
+                && let Ok(secs) = v.trim().trim_matches('"').parse::<u32>()
+            {
+                return Some(secs);
+            }
+        }
+    }
+    for h in req.headers.iter() {
+        if let Header::Expires(exp) = h
+            && let Ok(v) = exp.value().trim().parse::<u32>()
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn extract_contact_socket_addr(req: &rsipstack::sip::Request) -> Option<SocketAddr> {
+    let contact = req.contact_header().ok()?.typed().ok()?;
+    let uri = contact.uri;
+    let port = uri.host_with_port.port.map(u16::from).unwrap_or(5060);
+    match uri.host_with_port.host {
+        rsipstack::sip::Host::IpAddr(ip) => Some(SocketAddr::new(ip, port)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn location_store_upsert_max_contacts_and_kick() {
+        let store = LocationStore::new();
+        let now = Utc::now();
+        let b1 = LocationBinding {
+            id: "b1".into(),
+            username: "1001".into(),
+            realm: "public".into(),
+            contact_uri: "sip:1001@1.1.1.1:5060".into(),
+            target_addr: "1.1.1.1:5060".parse().unwrap(),
+            user_agent: "MicroSIP".into(),
+            registered_at: now,
+            expires_at: now + chrono::Duration::seconds(120),
+        };
+        let b2 = LocationBinding {
+            id: "b2".into(),
+            username: "1001".into(),
+            realm: "public".into(),
+            contact_uri: "sip:1001@2.2.2.2:5060".into(),
+            target_addr: "2.2.2.2:5060".parse().unwrap(),
+            user_agent: "Linphone".into(),
+            registered_at: now,
+            expires_at: now + chrono::Duration::seconds(120),
+        };
+
+        assert_eq!(store.upsert(b1, 1), 1);
+        // max_contacts = 1 -> evicts b1
+        assert_eq!(store.upsert(b2, 1), 1);
+        let found = store.lookup("1001");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "b2");
+
+        let (kicked, total) = store.kick("b2");
+        assert!(kicked);
+        assert_eq!(total, 0);
+    }
+}
