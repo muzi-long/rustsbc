@@ -1,0 +1,108 @@
+main:
+  push:
+    - name: build-rustsbc
+      runner:
+        tags: cnb:arch:amd64
+      services:
+        - docker
+      docker:
+        volumes:
+          - /usr/local/cargo/registry
+          - /root/.cache/rustsbc-target
+      env:
+        IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}
+      stages:
+        - name: build-web
+          image: node:22-bookworm-slim
+          script:
+            - cd web
+            - npm ci
+            - npm run build
+
+        - name: ci
+          image: rust:1.92-bookworm
+          env:
+            CARGO_TARGET_DIR: /root/.cache/rustsbc-target
+          script:
+            - printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n' > /usr/local/cargo/config.toml
+            - rustup component add rustfmt clippy
+            - cargo fmt --check
+            - cargo clippy --locked --all-targets -- -D warnings
+            - cargo test --locked
+
+        - name: build-and-push
+          script:
+            - TAG=$(date +%Y%m%d)-$(echo "$CNB_COMMIT" | cut -c1-7)
+            - echo "build and push $IMAGE:$TAG"
+            - docker buildx build --platform linux/amd64 --progress=plain --cache-from type=registry,ref=$IMAGE:buildcache --cache-to type=registry,ref=$IMAGE:buildcache,mode=max,image-manifest=true -t "$IMAGE:$TAG" -t "$IMAGE:latest" --push .
+            - echo "pushed $IMAGE:$TAG"
+
+.release: &release
+  - name: release-rustsbc
+    runner:
+      tags: cnb:arch:amd64
+    services:
+      - docker
+    docker:
+      volumes:
+        - /usr/local/cargo/registry
+    env:
+      IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}
+    stages:
+      - name: build-web
+        image: node:22-bookworm-slim
+        script:
+          - cd web
+          - npm ci
+          - npm run build
+
+      - name: build-binaries
+        image: rust:1.92-bookworm
+        script:
+          - printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n' > /usr/local/cargo/config.toml
+          - apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          - rustup target add aarch64-unknown-linux-gnu
+          - export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+          - |
+            set -e
+            mkdir -p dist
+            for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+              cargo build --release --locked --bin rustsbc --target $t
+              name=rustsbc-${CNB_BRANCH}-$t
+              mkdir -p dist/$name
+              cp target/$t/release/rustsbc rustsbc.example.toml README.md LICENSE dist/$name/
+              tar -C dist -czf dist/$name.tar.gz $name
+              (cd dist && sha256sum $name.tar.gz > $name.tar.gz.sha256)
+              rm -rf dist/$name
+            done
+            ls -lh dist
+
+      - name: changelog
+        image: cnbcool/changelog
+        settings:
+          latestChangeLogTarget: LATEST_CHANGELOG.md
+
+      - name: create-release
+        type: git:release
+        options:
+          tag: ${CNB_BRANCH}
+          descriptionFromFile: LATEST_CHANGELOG.md
+          latest: true
+
+      - name: upload-attachments
+        image: cnbcool/attachments:latest
+        settings:
+          tag: ${CNB_BRANCH}
+          attachments:
+            - "dist/*.tar.gz"
+            - "dist/*.sha256"
+
+      - name: push-version-image
+        script:
+          - VER=${CNB_BRANCH#v}
+          - docker buildx build --platform linux/amd64 --progress=plain --cache-from type=registry,ref=$IMAGE:buildcache -t "$IMAGE:$VER" --push .
+          - echo "pushed $IMAGE:$VER"
+
+"v*":
+  tag_push: *release
+  api_trigger_release: *release

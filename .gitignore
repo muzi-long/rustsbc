@@ -1,0 +1,13 @@
+/target
+/dist
+*.db
+*.db-shm
+*.db-wal
+rustsbc.toml
+.DS_Store
+
+# Frontend
+/web/node_modules
+/web/dist
+/web/.vite
+*.local

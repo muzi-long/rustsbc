@@ -1,0 +1,160 @@
+export interface SystemStatus {
+  version: string
+  mode: 'running' | 'draining'
+  started_at: string
+  uptime_secs: number
+  active_revision: number
+  realms_count: number
+  peers_count: number
+  routes_count: number
+  metrics: {
+    active_calls: number
+    total_calls: number
+    active_registrations: number
+    blocked_packets: number
+  }
+}
+
+export type TopologyMode = 'ext_to_int' | 'ext_to_ext' | 'lan_only' | 'custom'
+
+export interface RealmConfig {
+  name: string
+  description: string
+  sip_bind: string
+  sip_advertise?: string | null
+  transports: string[]
+  tls_bind?: string | null
+  wss_bind?: string | null
+  rtp_bind_ip: string
+  rtp_advertise_ip?: string | null
+  rtp_port_min: number
+  rtp_port_max: number
+  enabled: boolean
+}
+
+export interface RuntimeConfig {
+  topology: TopologyMode
+  realms: RealmConfig[]
+  peers: Array<Record<string, unknown>>
+  peer_groups: Array<Record<string, unknown>>
+  routes: Array<Record<string, unknown>>
+  registrar: Record<string, unknown>
+  security: Record<string, unknown>
+}
+
+export interface ConfigEnvelope {
+  revision: number
+  config: RuntimeConfig
+}
+
+export interface RevisionSummary {
+  revision: number
+  note: string
+  created_by: string
+  created_at: string
+}
+
+export interface SipAccount {
+  id: number
+  username: string
+  realm: string
+  password: string
+  display_name: string
+  max_contacts: number
+  enabled: boolean
+  created_at: string
+}
+
+export interface SecurityBan {
+  id: number
+  ip: string
+  reason: string
+  expires_at?: string | null
+  created_at: string
+}
+
+const TOKEN_KEY = 'rustsbc_token'
+
+export function getToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY)
+}
+
+export function setToken(token: string | null) {
+  if (token) {
+    localStorage.setItem(TOKEN_KEY, token)
+  } else {
+    localStorage.removeItem(TOKEN_KEY)
+  }
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = getToken()
+  const headers = new Headers(init.headers)
+  if (!headers.has('Content-Type') && init.body) {
+    headers.set('Content-Type', 'application/json')
+  }
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`)
+  }
+  const resp = await fetch(`/api/v1${path}`, { ...init, headers })
+  if (resp.status === 401) {
+    setToken(null)
+    throw new Error('UNAUTHORIZED')
+  }
+  if (!resp.ok) {
+    const data = await resp.json().catch(() => ({ error: resp.statusText }))
+    throw new Error(data.error || resp.statusText)
+  }
+  const ct = resp.headers.get('content-type') || ''
+  if (ct.includes('application/json')) {
+    return (await resp.json()) as T
+  }
+  return (await resp.text()) as T
+}
+
+export const api = {
+  login: (username: string, password: string) =>
+    request<{ token: string; username: string; role: string }>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  status: () => request<SystemStatus>('/status'),
+  reload: () => request<{ reloaded: boolean; revision: number }>('/system/reload', { method: 'POST' }),
+  drain: () => request<{ mode: string }>('/system/drain', { method: 'POST' }),
+  resume: () => request<{ mode: string }>('/system/resume', { method: 'POST' }),
+  getConfig: () => request<ConfigEnvelope>('/config'),
+  putConfig: (config: RuntimeConfig, note: string) =>
+    request<ConfigEnvelope>('/config', {
+      method: 'PUT',
+      body: JSON.stringify({ config, note }),
+    }),
+  applyPreset: (mode: TopologyMode, private_ip: string, public_ip?: string) =>
+    request<ConfigEnvelope>('/config/apply-preset', {
+      method: 'POST',
+      body: JSON.stringify({ mode, private_ip, public_ip: public_ip || null }),
+    }),
+  listRevisions: () => request<RevisionSummary[]>('/config/revisions'),
+  rollback: (revision: number) =>
+    request<ConfigEnvelope>(`/config/rollback/${revision}`, { method: 'POST' }),
+  exportToml: () => request<string>('/config/export'),
+  listAccounts: () => request<SipAccount[]>('/accounts'),
+  createAccount: (payload: {
+    username: string
+    realm: string
+    password: string
+    display_name: string
+    max_contacts: number
+  }) =>
+    request<SipAccount>('/accounts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteAccount: (id: number) => request(`/accounts/${id}`, { method: 'DELETE' }),
+  listBans: () => request<SecurityBan[]>('/security/bans'),
+  addBan: (ip: string, reason: string, ttl_secs?: number) =>
+    request<SecurityBan>('/security/bans', {
+      method: 'POST',
+      body: JSON.stringify({ ip, reason, ttl_secs: ttl_secs || null }),
+    }),
+  removeBan: (id: number) => request(`/security/bans/${id}`, { method: 'DELETE' }),
+}

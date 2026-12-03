@@ -1,0 +1,25 @@
+# RustSBC 引导配置文件（仅包含启动期基础参数；Realm / Peer / Route / 账号均在 Web 管理台或 SQLite 中管理）
+
+[server]
+# Web 管理台与 REST API 监听地址（生产 ECS 建议配合安全组限制来源 IP，或设为 127.0.0.1 由反代暴露）
+admin_listen = "0.0.0.0:8080"
+# 可选：为管理台启用 HTTPS（留空为 HTTP；设为 "self-signed" 自动生成自签证书）
+# admin_tls = "self-signed"
+
+[storage]
+# SQLite 数据文件路径（自动建目录并启用 WAL 模式）
+db_path = "./data/rustsbc.db"
+
+[auth]
+# 首次启动无管理员账号时自动初始化；也可通过环境变量 RUSTSBC_ADMIN_PASSWORD 覆盖
+initial_username = "admin"
+# 留空则在首次启动时自动生成随机强密码并打印到日志
+initial_password = ""
+# JWT 签名密钥（留空时自动生成并持久化到数据库）
+jwt_secret = ""
+
+[log]
+# 日志级别：trace / debug / info / warn / error
+level = "info"
+# 日志格式：pretty / json
+format = "pretty"

@@ -1,0 +1,40 @@
+[package]
+name = "rustsbc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Single-binary Rust Session Border Controller (SIP B2BUA + RTP/SRTP/WebRTC Relay + Registrar + Web Console)"
+license = "MIT"
+repository = "https://github.com/muzi-long/rustsbc"
+
+[dependencies]
+anyhow = "1"
+arc-swap = "1"
+axum = { version = "0.8", features = ["json", "macros"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+mime_guess = "2"
+rand = "0.9"
+ring = "0.17"
+rsipstack = "0.7.7"
+rusqlite = { version = "0.37", features = ["bundled"] }
+rust-embed = "8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true

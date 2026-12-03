@@ -1,0 +1,722 @@
+import { FormEvent, useCallback, useEffect, useState } from 'react'
+import {
+  Activity,
+  Download,
+  History,
+  LogOut,
+  Network,
+  PauseCircle,
+  PlayCircle,
+  RefreshCw,
+  Shield,
+  Sliders,
+  Trash2,
+  Users,
+} from 'lucide-react'
+import {
+  api,
+  ConfigEnvelope,
+  getToken,
+  RevisionSummary,
+  SecurityBan,
+  setToken,
+  SipAccount,
+  SystemStatus,
+  TopologyMode,
+} from './api'
+
+type Tab = 'dashboard' | 'topology' | 'accounts' | 'security' | 'revisions'
+
+export default function App() {
+  const [authed, setAuthed] = useState<boolean>(Boolean(getToken()))
+  const [username, setUsername] = useState('admin')
+  const [password, setPassword] = useState('')
+  const [loginError, setLoginError] = useState('')
+  const [tab, setTab] = useState<Tab>('dashboard')
+
+  const [status, setStatus] = useState<SystemStatus | null>(null)
+  const [cfgEnv, setCfgEnv] = useState<ConfigEnvelope | null>(null)
+  const [cfgEditor, setCfgEditor] = useState('')
+  const [cfgNote, setCfgNote] = useState('')
+  const [revisions, setRevisions] = useState<RevisionSummary[]>([])
+  const [accounts, setAccounts] = useState<SipAccount[]>([])
+  const [bans, setBans] = useState<SecurityBan[]>([])
+  const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
+
+  // Topology preset form
+  const [presetMode, setPresetMode] = useState<TopologyMode>('ext_to_int')
+  const [privIp, setPrivIp] = useState('172.16.0.10')
+  const [pubIp, setPubIp] = useState('')
+
+  // Account form
+  const [accUser, setAccUser] = useState('')
+  const [accRealm, setAccRealm] = useState('public')
+  const [accPass, setAccPass] = useState('')
+  const [accDisplay, setAccDisplay] = useState('')
+
+  // Ban form
+  const [banIp, setBanIp] = useState('')
+  const [banReason, setBanReason] = useState('')
+
+  const notify = (kind: 'ok' | 'err', text: string) => {
+    setNotice({ kind, text })
+    setTimeout(() => setNotice((prev) => (prev?.text === text ? null : prev)), 4000)
+  }
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [st, cfg, revs, accs, bn] = await Promise.all([
+        api.status(),
+        api.getConfig(),
+        api.listRevisions(),
+        api.listAccounts(),
+        api.listBans(),
+      ])
+      setStatus(st)
+      setCfgEnv(cfg)
+      setCfgEditor(JSON.stringify(cfg.config, null, 2))
+      setRevisions(revs)
+      setAccounts(accs)
+      setBans(bn)
+    } catch (e) {
+      if (e instanceof Error && e.message === 'UNAUTHORIZED') {
+        setAuthed(false)
+      } else if (e instanceof Error) {
+        notify('err', e.message)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!authed) return
+    void loadAll()
+    const timer = setInterval(() => {
+      api.status().then(setStatus).catch(() => {})
+    }, 5000)
+    return () => clearInterval(timer)
+  }, [authed, loadAll])
+
+  async function handleLogin(e: FormEvent) {
+    e.preventDefault()
+    setLoginError('')
+    try {
+      const res = await api.login(username, password)
+      setToken(res.token)
+      setAuthed(true)
+      setPassword('')
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : '登录失败')
+    }
+  }
+
+  function handleLogout() {
+    setToken(null)
+    setAuthed(false)
+  }
+
+  async function handleApplyPreset() {
+    try {
+      const env = await api.applyPreset(presetMode, privIp, pubIp)
+      setCfgEnv(env)
+      setCfgEditor(JSON.stringify(env.config, null, 2))
+      notify('ok', `已应用拓扑预设，当前配置版本 #${env.revision}`)
+      void loadAll()
+    } catch (e) {
+      notify('err', e instanceof Error ? e.message : '应用预设失败')
+    }
+  }
+
+  async function handleSaveConfig() {
+    try {
+      const parsed = JSON.parse(cfgEditor)
+      const env = await api.putConfig(parsed, cfgNote || 'Web 控制台编辑配置')
+      setCfgEnv(env)
+      setCfgNote('')
+      notify('ok', `配置已校验并热生效（版本 #${env.revision}）`)
+      void loadAll()
+    } catch (e) {
+      notify('err', e instanceof Error ? e.message : '保存失败')
+    }
+  }
+
+  async function handleExportToml() {
+    try {
+      const tomlText = await api.exportToml()
+      const blob = new Blob([tomlText], { type: 'application/toml' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `rustsbc-rev-${cfgEnv?.revision ?? 0}.toml`
+      a.click()
+      URL.revokeObjectURL(url)
+    } catch (e) {
+      notify('err', e instanceof Error ? e.message : '导出失败')
+    }
+  }
+
+  async function handleCreateAccount(e: FormEvent) {
+    e.preventDefault()
+    try {
+      await api.createAccount({
+        username: accUser,
+        realm: accRealm,
+        password: accPass,
+        display_name: accDisplay,
+        max_contacts: 3,
+      })
+      setAccUser('')
+      setAccPass('')
+      setAccDisplay('')
+      notify('ok', 'SIP 账号已创建')
+      void loadAll()
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : '创建失败')
+    }
+  }
+
+  async function handleAddBan(e: FormEvent) {
+    e.preventDefault()
+    try {
+      await api.addBan(banIp, banReason || '手动封禁')
+      setBanIp('')
+      setBanReason('')
+      notify('ok', '已加入安全封禁列表')
+      void loadAll()
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : '操作失败')
+    }
+  }
+
+  if (!authed) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-950 p-4">
+        <form
+          onSubmit={handleLogin}
+          className="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-900/90 p-7 shadow-2xl space-y-5"
+        >
+          <div>
+            <div className="inline-flex items-center gap-2 text-emerald-400 text-xs font-semibold tracking-wider uppercase">
+              <Shield className="w-4 h-4" /> Session Border Controller
+            </div>
+            <h1 className="mt-1 text-2xl font-bold text-white">RustSBC 控制台</h1>
+            <p className="mt-1 text-xs text-slate-400">
+              单二进制 SIP B2BUA · RTP/WebRTC 网关 · 注册中心
+            </p>
+          </div>
+          {loginError && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+              {loginError}
+            </div>
+          )}
+          <div className="space-y-3">
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">管理员账号</label>
+              <input
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-emerald-500 focus:outline-none"
+                required
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">密码</label>
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="首次启动密码见服务日志"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-emerald-500 focus:outline-none"
+                required
+              />
+            </div>
+          </div>
+          <button
+            type="submit"
+            className="w-full rounded-lg bg-emerald-500 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-400 transition cursor-pointer"
+          >
+            登录管理台
+          </button>
+        </form>
+      </div>
+    )
+  }
+
+  const navItems: Array<{ id: Tab; label: string; icon: typeof Activity }> = [
+    { id: 'dashboard', label: '运行总览', icon: Activity },
+    { id: 'topology', label: '拓扑与网络域', icon: Network },
+    { id: 'accounts', label: 'SIP 注册账号', icon: Users },
+    { id: 'security', label: '安全与封禁', icon: Shield },
+    { id: 'revisions', label: '版本与回滚', icon: History },
+  ]
+
+  return (
+    <div className="min-h-screen flex bg-slate-950 text-slate-100">
+      {/* Sidebar */}
+      <aside className="w-60 shrink-0 border-r border-slate-800 bg-slate-900/60 flex flex-col">
+        <div className="px-5 py-5 border-b border-slate-800">
+          <div className="flex items-center gap-2 text-emerald-400 font-bold text-lg">
+            <Sliders className="w-5 h-5" /> RustSBC
+          </div>
+          <div className="mt-1 text-xs text-slate-400">
+            v{status?.version ?? '0.1.0'} · Rev #{status?.active_revision ?? '-'}
+          </div>
+        </div>
+        <nav className="flex-1 p-3 space-y-1">
+          {navItems.map((item) => {
+            const Icon = item.icon
+            const active = tab === item.id
+            return (
+              <button
+                key={item.id}
+                onClick={() => setTab(item.id)}
+                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition cursor-pointer ${
+                  active
+                    ? 'bg-emerald-500/15 text-emerald-300 font-medium border border-emerald-500/30'
+                    : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-100'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                {item.label}
+              </button>
+            )
+          })}
+        </nav>
+        <div className="p-3 border-t border-slate-800">
+          <button
+            onClick={handleLogout}
+            className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 hover:bg-slate-800 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" /> 退出登录
+          </button>
+        </div>
+      </aside>
+
+      {/* Main */}
+      <main className="flex-1 p-6 overflow-y-auto space-y-6">
+        {notice && (
+          <div
+            className={`rounded-lg px-4 py-2.5 text-sm border ${
+              notice.kind === 'ok'
+                ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300'
+                : 'bg-rose-500/10 border-rose-500/40 text-rose-300'
+            }`}
+          >
+            {notice.text}
+          </div>
+        )}
+
+        {tab === 'dashboard' && status && (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h2 className="text-xl font-bold">节点运行总览</h2>
+                <p className="text-xs text-slate-400 mt-1">
+                  当前拓扑模式：<span className="text-emerald-400 font-mono">{cfgEnv?.config.topology}</span> · 运行时长 {status.uptime_secs}s
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <span
+                  className={`px-3 py-1 rounded-full text-xs font-medium ${
+                    status.mode === 'running'
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                  }`}
+                >
+                  {status.mode === 'running' ? '运行中 Running' : '排空中 Draining'}
+                </span>
+                <button
+                  onClick={async () => {
+                    await api.reload()
+                    notify('ok', '配置快照已热重载')
+                    void loadAll()
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs hover:bg-slate-800 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" /> 热重载
+                </button>
+                {status.mode === 'running' ? (
+                  <button
+                    onClick={async () => {
+                      await api.drain()
+                      notify('ok', '已进入排空模式（新呼入将回 503）')
+                      void loadAll()
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-300 hover:bg-amber-500/20 cursor-pointer"
+                  >
+                    <PauseCircle className="w-3.5 h-3.5" /> 排空节点
+                  </button>
+                ) : (
+                  <button
+                    onClick={async () => {
+                      await api.resume()
+                      notify('ok', '已恢复接流')
+                      void loadAll()
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
+                  >
+                    <PlayCircle className="w-3.5 h-3.5" /> 恢复运行
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {[
+                { label: '活跃通话', value: status.metrics.active_calls, sub: `累计 ${status.metrics.total_calls} 通` },
+                { label: '在线注册终端', value: status.metrics.active_registrations, sub: `本地账号 ${accounts.length} 个` },
+                { label: '网络域 / 路由', value: `${status.realms_count} / ${status.routes_count}`, sub: `对端线路 ${status.peers_count} 个` },
+                { label: '防火墙拦截', value: status.metrics.blocked_packets, sub: `封禁规则 ${bans.length} 条` },
+              ].map((card) => (
+                <div key={card.label} className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+                  <div className="text-xs text-slate-400">{card.label}</div>
+                  <div className="mt-2 text-2xl font-bold text-white font-mono">{card.value}</div>
+                  <div className="mt-1 text-xs text-slate-500">{card.sub}</div>
+                </div>
+              ))}
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+              <h3 className="text-sm font-semibold mb-3">当前已生效网络域（Realms）</h3>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-2 pr-4">名称</th>
+                      <th className="py-2 pr-4">SIP 监听</th>
+                      <th className="py-2 pr-4">对外宣告 IP</th>
+                      <th className="py-2 pr-4">协议</th>
+                      <th className="py-2 pr-4">RTP 端口段</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70 font-mono">
+                    {cfgEnv?.config.realms.map((r) => (
+                      <tr key={r.name}>
+                        <td className="py-2.5 pr-4 text-emerald-300 font-semibold">{r.name}</td>
+                        <td className="py-2.5 pr-4">{r.sip_bind}</td>
+                        <td className="py-2.5 pr-4">{r.sip_advertise || '-'}</td>
+                        <td className="py-2.5 pr-4 uppercase">{r.transports.join(', ')}</td>
+                        <td className="py-2.5 pr-4">
+                          {r.rtp_port_min} - {r.rtp_port_max}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'topology' && (
+          <div className="space-y-6">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xl font-bold">拓扑预设向导 & 声明式配置</h2>
+              <button
+                onClick={handleExportToml}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs hover:bg-slate-800 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" /> 导出 TOML
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+              <div className="text-sm font-semibold">一键切换三种 ECS 部署拓扑</div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {[
+                  { id: 'ext_to_int' as TopologyMode, title: '外网 ↔ 内网', desc: 'ECS 公网 EIP 接入终端/运营商，桥接内网 FreeSWITCH/PBX' },
+                  { id: 'ext_to_ext' as TopologyMode, title: '外网 ↔ 外网', desc: 'ECS 作为公网锚点，打通 NAT 终端互通或远端 Trunk' },
+                  { id: 'lan_only' as TopologyMode, title: '纯内网模式', desc: '内网多集群隔离、拓扑隐藏与 B2BUA 规范化' },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setPresetMode(opt.id)}
+                    className={`text-left rounded-xl p-4 border transition cursor-pointer ${
+                      presetMode === opt.id
+                        ? 'border-emerald-500 bg-emerald-500/10'
+                        : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="font-semibold text-sm text-white">{opt.title}</div>
+                    <div className="text-xs text-slate-400 mt-1">{opt.desc}</div>
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">ECS 私网 IP</label>
+                  <input
+                    value={privIp}
+                    onChange={(e) => setPrivIp(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">公网 EIP（纯内网可留空）</label>
+                  <input
+                    value={pubIp}
+                    onChange={(e) => setPubIp(e.target.value)}
+                    placeholder="例如 1.2.3.4"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono"
+                  />
+                </div>
+                <button
+                  onClick={handleApplyPreset}
+                  className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400 cursor-pointer"
+                >
+                  生成并应用预设
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="text-sm font-semibold">完整业务配置（Realms / Peers / Routes / Registrar / Security）</div>
+                <span className="text-xs text-slate-400">当前生效版本 #{cfgEnv?.revision}</span>
+              </div>
+              <textarea
+                value={cfgEditor}
+                onChange={(e) => setCfgEditor(e.target.value)}
+                rows={18}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+              />
+              <div className="flex gap-3">
+                <input
+                  value={cfgNote}
+                  onChange={(e) => setCfgNote(e.target.value)}
+                  placeholder="本次变更备注（写入配置历史）"
+                  className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs"
+                />
+                <button
+                  onClick={handleSaveConfig}
+                  className="rounded-lg bg-emerald-500 px-5 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 cursor-pointer"
+                >
+                  校验并热生效
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'accounts' && (
+          <div className="space-y-6">
+            <h2 className="text-xl font-bold">SIP 注册账号管理（Registrar）</h2>
+            <form
+              onSubmit={handleCreateAccount}
+              className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 grid grid-cols-1 md:grid-cols-5 gap-3 items-end"
+            >
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">分机/用户名</label>
+                <input
+                  value={accUser}
+                  onChange={(e) => setAccUser(e.target.value)}
+                  placeholder="1001"
+                  required
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">所属域 (Realm)</label>
+                <input
+                  value={accRealm}
+                  onChange={(e) => setAccRealm(e.target.value)}
+                  required
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">鉴权密码</label>
+                <input
+                  value={accPass}
+                  onChange={(e) => setAccPass(e.target.value)}
+                  required
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">显示名</label>
+                <input
+                  value={accDisplay}
+                  onChange={(e) => setAccDisplay(e.target.value)}
+                  placeholder="坐席 A"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400 cursor-pointer"
+              >
+                新增账号
+              </button>
+            </form>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+              <table className="w-full text-left text-xs">
+                <thead className="text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th className="py-2">用户名</th>
+                    <th className="py-2">Realm</th>
+                    <th className="py-2">显示名</th>
+                    <th className="py-2">最大终端数</th>
+                    <th className="py-2">创建时间</th>
+                    <th className="py-2 text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {accounts.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-6 text-center text-slate-500">
+                        暂无本地 SIP 账号
+                      </td>
+                    </tr>
+                  ) : (
+                    accounts.map((a) => (
+                      <tr key={a.id}>
+                        <td className="py-2.5 font-mono text-emerald-300">{a.username}</td>
+                        <td className="py-2.5 font-mono">{a.realm}</td>
+                        <td className="py-2.5">{a.display_name || '-'}</td>
+                        <td className="py-2.5">{a.max_contacts}</td>
+                        <td className="py-2.5 text-slate-400">{a.created_at}</td>
+                        <td className="py-2.5 text-right">
+                          <button
+                            onClick={async () => {
+                              await api.deleteAccount(a.id)
+                              notify('ok', `已删除账号 ${a.username}`)
+                              void loadAll()
+                            }}
+                            className="inline-flex items-center gap-1 text-rose-400 hover:text-rose-300 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" /> 删除
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === 'security' && (
+          <div className="space-y-6">
+            <h2 className="text-xl font-bold">边界安全与 IP 封禁</h2>
+            <form
+              onSubmit={handleAddBan}
+              className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 grid grid-cols-1 md:grid-cols-4 gap-3 items-end"
+            >
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">IP / CIDR</label>
+                <input
+                  value={banIp}
+                  onChange={(e) => setBanIp(e.target.value)}
+                  placeholder="203.0.113.5 或 203.0.113.0/24"
+                  required
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <label className="block text-xs text-slate-400 mb-1">封禁原因</label>
+                <input
+                  value={banReason}
+                  onChange={(e) => setBanReason(e.target.value)}
+                  placeholder="SIP 恶意扫描 / 暴力破解"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                className="rounded-lg bg-rose-500 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-400 cursor-pointer"
+              >
+                加入黑名单
+              </button>
+            </form>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+              <table className="w-full text-left text-xs">
+                <thead className="text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th className="py-2">IP / CIDR</th>
+                    <th className="py-2">原因</th>
+                    <th className="py-2">过期时间</th>
+                    <th className="py-2 text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {bans.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="py-6 text-center text-slate-500">
+                        当前无封禁记录
+                      </td>
+                    </tr>
+                  ) : (
+                    bans.map((b) => (
+                      <tr key={b.id}>
+                        <td className="py-2.5 font-mono text-rose-300">{b.ip}</td>
+                        <td className="py-2.5">{b.reason}</td>
+                        <td className="py-2.5 text-slate-400">{b.expires_at || '永久'}</td>
+                        <td className="py-2.5 text-right">
+                          <button
+                            onClick={async () => {
+                              await api.removeBan(b.id)
+                              notify('ok', `已解封 ${b.ip}`)
+                              void loadAll()
+                            }}
+                            className="text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                          >
+                            解封
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === 'revisions' && (
+          <div className="space-y-4">
+            <h2 className="text-xl font-bold">配置历史版本与一键回滚</h2>
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+              <table className="w-full text-left text-xs">
+                <thead className="text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th className="py-2">版本</th>
+                    <th className="py-2">备注</th>
+                    <th className="py-2">操作人</th>
+                    <th className="py-2">时间</th>
+                    <th className="py-2 text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {revisions.map((r) => (
+                    <tr key={r.revision}>
+                      <td className="py-2.5 font-mono text-emerald-300">#{r.revision}</td>
+                      <td className="py-2.5">{r.note}</td>
+                      <td className="py-2.5">{r.created_by}</td>
+                      <td className="py-2.5 text-slate-400">{r.created_at}</td>
+                      <td className="py-2.5 text-right">
+                        <button
+                          onClick={async () => {
+                            const env = await api.rollback(r.revision)
+                            notify('ok', `已回滚至 #${r.revision}（生成新版本 #${env.revision}）`)
+                            void loadAll()
+                          }}
+                          className="text-amber-300 hover:text-amber-200 cursor-pointer"
+                        >
+                          回滚到此版本
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  )
+}
