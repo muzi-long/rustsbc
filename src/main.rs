@@ -141,6 +141,7 @@ async fn run_serve(config_path: Option<&Path>) -> Result<()> {
         .await
         .context("Web 管理服务异常退出")?;
 
+    state.traces.flush();
     info!("RustSBC 已优雅退出");
     Ok(())
 }

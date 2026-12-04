@@ -323,6 +323,7 @@ impl SbcEngine {
             for r in current.values() {
                 r.shutdown();
             }
+            state_bg.traces.flush();
         });
 
         Ok(Self { realms, shutdown })

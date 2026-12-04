@@ -1,6 +1,8 @@
+use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -109,6 +111,7 @@ pub struct InitOutcome {
 }
 
 pub struct Storage {
+    db_path: PathBuf,
     conn: Mutex<Connection>,
 }
 
@@ -122,16 +125,22 @@ impl Storage {
         }
         let conn = Connection::open(db_path)
             .with_context(|| format!("打开 SQLite 数据库失败: {}", db_path.display()))?;
+        conn.busy_timeout(Duration::from_secs(3))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;",
         )?;
         let storage = Self {
+            db_path: db_path.to_path_buf(),
             conn: Mutex::new(conn),
         };
         storage.migrate()?;
         Ok(storage)
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
     }
 
     fn migrate(&self) -> Result<()> {
@@ -192,7 +201,21 @@ impl Storage {
                 key_pem TEXT NOT NULL,
                 is_self_signed INTEGER NOT NULL DEFAULT 1,
                 updated_at TEXT NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS sip_locations (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                realm TEXT NOT NULL,
+                contact_uri TEXT NOT NULL,
+                target_addr TEXT NOT NULL,
+                transport TEXT,
+                user_agent TEXT NOT NULL DEFAULT '',
+                registered_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                expires_at_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sip_locations_user ON sip_locations(username);
+            CREATE INDEX IF NOT EXISTS idx_sip_locations_exp ON sip_locations(expires_at_ms);",
         )?;
         Ok(())
     }
@@ -637,6 +660,153 @@ impl Storage {
             is_self_signed,
             updated_at,
         })
+    }
+
+    /// 读取所有未过期的 SIP 注册绑定（重启后自动恢复在线终端，不丢失分机状态）。
+    pub fn load_active_locations(&self) -> Result<Vec<crate::sip::registrar::LocationBinding>> {
+        let now_ms = Utc::now().timestamp_millis();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let _ = conn.execute(
+            "DELETE FROM sip_locations WHERE expires_at_ms <= ?1",
+            params![now_ms],
+        );
+        let mut stmt = conn.prepare(
+            "SELECT id, username, realm, contact_uri, target_addr, transport, user_agent, registered_at, expires_at
+             FROM sip_locations
+             WHERE expires_at_ms > ?1
+             ORDER BY registered_at ASC",
+        )?;
+        let rows = stmt.query_map(params![now_ms], |r| {
+            let id: String = r.get(0)?;
+            let username: String = r.get(1)?;
+            let realm: String = r.get(2)?;
+            let contact_uri: String = r.get(3)?;
+            let target_str: String = r.get(4)?;
+            let transport: Option<String> = r.get(5)?;
+            let user_agent: String = r.get(6)?;
+            let reg_str: String = r.get(7)?;
+            let exp_str: String = r.get(8)?;
+            Ok((
+                id,
+                username,
+                realm,
+                contact_uri,
+                target_str,
+                transport,
+                user_agent,
+                reg_str,
+                exp_str,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                id,
+                username,
+                realm,
+                contact_uri,
+                target_str,
+                transport,
+                user_agent,
+                reg_str,
+                exp_str,
+            ) = row?;
+            let Ok(target_addr) = target_str.parse::<SocketAddr>() else {
+                continue;
+            };
+            let Ok(registered_at) =
+                DateTime::parse_from_rfc3339(&reg_str).map(|d| d.with_timezone(&Utc))
+            else {
+                continue;
+            };
+            let Ok(expires_at) =
+                DateTime::parse_from_rfc3339(&exp_str).map(|d| d.with_timezone(&Utc))
+            else {
+                continue;
+            };
+            out.push(crate::sip::registrar::LocationBinding {
+                id,
+                username,
+                realm,
+                contact_uri,
+                target_addr,
+                transport,
+                user_agent,
+                registered_at,
+                expires_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// 原子同步单个用户的当前全部在线绑定（覆盖写入，避免并发残留脏数据）。
+    pub fn replace_user_locations(
+        &self,
+        username: &str,
+        bindings: &[crate::sip::registrar::LocationBinding],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("sqlite lock poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM sip_locations WHERE username = ?1",
+            params![username],
+        )?;
+        if !bindings.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO sip_locations (
+                    id, username, realm, contact_uri, target_addr, transport,
+                    user_agent, registered_at, expires_at, expires_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for b in bindings {
+                stmt.execute(params![
+                    b.id,
+                    b.username,
+                    b.realm,
+                    b.contact_uri,
+                    b.target_addr.to_string(),
+                    b.transport,
+                    b.user_agent,
+                    b.registered_at.to_rfc3339(),
+                    b.expires_at.to_rfc3339(),
+                    b.expires_at.timestamp_millis(),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_location(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute("DELETE FROM sip_locations WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn delete_expired_locations(&self, now_ms: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "DELETE FROM sip_locations WHERE expires_at_ms <= ?1",
+            params![now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_locations_by_ids(&self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("sqlite lock poisoned");
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM sip_locations WHERE id = ?1")?;
+            for id in ids {
+                stmt.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 

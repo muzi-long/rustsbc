@@ -1,13 +1,22 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use rusqlite::{Connection, params};
 use serde::Serialize;
+use tokio::sync::mpsc;
+use tracing::warn;
 
-const MAX_TRACE_EVENTS: usize = 2000;
-const MAX_CALL_ID_ALIASES: usize = 2000;
+const TRACE_QUEUE_CAP: usize = 4096;
+const BATCH_MAX_SIZE: usize = 128;
+const BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+const RETENTION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const DEFAULT_MAX_ROWS: i64 = 50_000;
+const DEFAULT_RETENTION_HOURS: i64 = 72;
+const MAX_CALL_ID_ALIASES: usize = 4096;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SipTraceEvent {
@@ -50,32 +59,97 @@ pub struct SipTraceSessionDetail {
     pub events: Vec<SipTraceEvent>,
 }
 
-/// 内存环形 SIP 信令追踪缓冲：支持按通话合并（A/B 双腿关联）+ 可选 HOMER HEP v3 UDP 导出。
+enum WriterCmd {
+    Event(Box<SipTraceEvent>),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+/// 独立 SQLite (`traces.db`, WAL) + 异步有界队列批量写入的 SIP 信令追踪存储：
+/// - SIP 主路径仅 `try_send`，绝不阻塞或 OOM；
+/// - 与业务配置库 `rustsbc.db` 物理分离，无锁竞争；
+/// - 自动按时间（72h）与行数上限（50,000）滚动清理防磁盘膨胀。
 pub struct SipTraceBuffer {
-    seq: AtomicU64,
-    events: Mutex<VecDeque<SipTraceEvent>>,
-    /// B 腿 Call-ID -> A 腿 session_id 映射，保证被叫挂机 BYE 也能合并到同一通话
+    read_conn: Arc<Mutex<Connection>>,
+    tx: mpsc::Sender<WriterCmd>,
     call_id_aliases: Mutex<HashMap<String, String>>,
     hep_sock: Option<UdpSocket>,
 }
 
-impl Default for SipTraceBuffer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl SipTraceBuffer {
-    pub fn new() -> Self {
-        let hep_sock = UdpSocket::bind("0.0.0.0:0").ok();
-        if let Some(ref s) = hep_sock {
-            let _ = s.set_nonblocking(true);
+    /// 基于主库路径自动在同目录创建 `traces.db`（或在单测中传 `:memory:`）。
+    pub fn open_beside(main_db_path: &Path) -> anyhow::Result<Self> {
+        let trace_path = if main_db_path.to_string_lossy() == ":memory:" {
+            main_db_path.to_path_buf()
+        } else {
+            let parent = main_db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            std::fs::create_dir_all(parent)?;
+            parent.join("traces.db")
+        };
+        Self::open(&trace_path)
+    }
+
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && path.to_string_lossy() != ":memory:"
+        {
+            std::fs::create_dir_all(parent)?;
         }
-        Self {
-            seq: AtomicU64::new(1),
-            events: Mutex::new(VecDeque::with_capacity(MAX_TRACE_EVENTS)),
+        let writer_conn = open_trace_conn(path)?;
+        let read_conn = if path.to_string_lossy() == ":memory:" {
+            // 仅单测 :memory: 共用连接
+            Arc::new(Mutex::new(writer_conn))
+        } else {
+            let reader = open_trace_conn(path)?;
+            let (tx, rx) = mpsc::channel::<WriterCmd>(TRACE_QUEUE_CAP);
+            spawn_writer_thread(writer_conn, rx);
+            return Ok(Self {
+                read_conn: Arc::new(Mutex::new(reader)),
+                tx,
+                call_id_aliases: Mutex::new(HashMap::new()),
+                hep_sock: bind_hep_sock(),
+            });
+        };
+
+        let (tx, mut rx) = mpsc::channel::<WriterCmd>(TRACE_QUEUE_CAP);
+        let shared_conn = read_conn.clone();
+        std::thread::Builder::new()
+            .name("rustsbc-trace-mem".into())
+            .spawn(move || {
+                while let Some(cmd) = rx.blocking_recv() {
+                    match cmd {
+                        WriterCmd::Event(ev) => {
+                            let conn = shared_conn.lock().expect("trace conn lock");
+                            let _ = insert_batch(&conn, std::slice::from_ref(ev.as_ref()));
+                        }
+                        WriterCmd::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            read_conn,
+            tx,
             call_id_aliases: Mutex::new(HashMap::new()),
-            hep_sock,
+            hep_sock: bind_hep_sock(),
+        })
+    }
+
+    /// 供单测快速构造内存 SQLite 实例。
+    pub fn in_memory() -> Self {
+        Self::open(Path::new(":memory:")).expect("open in-memory trace db")
+    }
+
+    /// 等待异步写入队列刷盘（用于测试断言与优雅停机）。
+    pub fn flush(&self) {
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        if self.tx.try_send(WriterCmd::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
         }
     }
 
@@ -164,7 +238,7 @@ impl SipTraceBuffer {
 
         let now = Utc::now();
         let ev = SipTraceEvent {
-            seq: self.seq.fetch_add(1, Ordering::Relaxed),
+            seq: 0,
             timestamp: now.to_rfc3339(),
             timestamp_ms: now.timestamp_millis(),
             session_id: session_id.to_string(),
@@ -178,93 +252,298 @@ impl SipTraceBuffer {
             peer_addr: peer_addr.to_string(),
             raw_message,
         };
-        let mut q = self.events.lock().expect("trace lock");
-        if q.len() >= MAX_TRACE_EVENTS {
-            q.pop_front();
-        }
-        q.push_back(ev);
+        // 非阻塞入队：极端洪泛时宁可丢弃追踪事件，也不阻塞真实通话或导致内存暴涨
+        let _ = self.tx.try_send(WriterCmd::Event(Box::new(ev)));
     }
 
     pub fn query(&self, filter: Option<&str>, limit: usize) -> Vec<SipTraceEvent> {
-        let q = self.events.lock().expect("trace lock");
-        let needle = filter.map(|s| s.trim().to_ascii_lowercase());
-        q.iter()
-            .rev()
-            .filter(|ev| match &needle {
-                Some(n) if !n.is_empty() => {
-                    ev.session_id.to_ascii_lowercase().contains(n)
-                        || ev.call_id.to_ascii_lowercase().contains(n)
-                        || ev.from_user.to_ascii_lowercase().contains(n)
-                        || ev.to_user.to_ascii_lowercase().contains(n)
-                        || ev.method_or_status.to_ascii_lowercase().contains(n)
-                        || ev.peer_addr.to_ascii_lowercase().contains(n)
-                }
-                _ => true,
-            })
-            .take(limit)
-            .cloned()
-            .collect()
+        self.flush();
+        let conn = self.read_conn.lock().expect("trace read lock");
+        let needle = filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.to_ascii_lowercase()));
+
+        let sql = if needle.is_some() {
+            "SELECT seq, timestamp, timestamp_ms, session_id, leg, direction, realm, call_id, method_or_status, from_user, to_user, peer_addr, raw_message
+             FROM sip_traces
+             WHERE lower(session_id) LIKE ?1
+                OR lower(call_id) LIKE ?1
+                OR lower(from_user) LIKE ?1
+                OR lower(to_user) LIKE ?1
+                OR lower(method_or_status) LIKE ?1
+                OR lower(peer_addr) LIKE ?1
+             ORDER BY seq DESC
+             LIMIT ?2"
+        } else {
+            "SELECT seq, timestamp, timestamp_ms, session_id, leg, direction, realm, call_id, method_or_status, from_user, to_user, peer_addr, raw_message
+             FROM sip_traces
+             ORDER BY seq DESC
+             LIMIT ?1"
+        };
+
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            return Vec::new();
+        };
+        let rows = if let Some(pat) = needle {
+            stmt.query_map(params![pat, limit as i64], map_trace_row)
+        } else {
+            stmt.query_map(params![limit as i64], map_trace_row)
+        };
+        rows.map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default()
     }
 
-    /// 按 `session_id` 合并通话/注册记录，按最近活动时间倒序返回摘要列表。
+    /// 按 `session_id` 合并通话/注册记录（直接走 SQLite 索引聚合，零内存堆积）。
     pub fn list_sessions(
         &self,
         filter: Option<&str>,
         kind_filter: Option<&str>,
         limit: usize,
     ) -> Vec<SipTraceSessionSummary> {
-        let q = self.events.lock().expect("trace lock");
-        let mut grouped: HashMap<&str, Vec<&SipTraceEvent>> = HashMap::new();
-        for ev in q.iter() {
-            grouped.entry(ev.session_id.as_str()).or_default().push(ev);
-        }
+        self.flush();
+        let conn = self.read_conn.lock().expect("trace read lock");
+
+        // 先按最新活动时间取出最近的候选 session_id（适当放大窗口用于 kind/关键词过滤）
+        let fetch_limit = (limit * 4).clamp(50, 1000) as i64;
+        let Ok(mut id_stmt) = conn.prepare(
+            "SELECT session_id, MAX(seq) AS last_seq
+             FROM sip_traces
+             GROUP BY session_id
+             ORDER BY last_seq DESC
+             LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let session_ids: Vec<String> = id_stmt
+            .query_map(params![fetch_limit], |r| r.get::<_, String>(0))
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default();
 
         let needle = filter.map(|s| s.trim().to_ascii_lowercase());
         let kind_want = kind_filter
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty() && s != "all");
 
-        let mut summaries: Vec<(u64, SipTraceSessionSummary)> = grouped
-            .into_values()
-            .filter_map(|evs| {
-                let summary = build_summary(&evs)?;
-                if let Some(ref kw) = kind_want
-                    && summary.kind != *kw
-                {
-                    return None;
-                }
-                if let Some(ref n) = needle
-                    && !n.is_empty()
-                {
-                    let matched = summary.session_id.to_ascii_lowercase().contains(n)
-                        || summary.from_user.to_ascii_lowercase().contains(n)
-                        || summary.to_user.to_ascii_lowercase().contains(n)
-                        || summary.status.to_ascii_lowercase().contains(n)
-                        || summary.realm.to_ascii_lowercase().contains(n)
-                        || evs
-                            .iter()
-                            .any(|e| e.peer_addr.to_ascii_lowercase().contains(n));
-                    if !matched {
-                        return None;
-                    }
-                }
-                let last_seq = evs.last().map(|e| e.seq).unwrap_or(0);
-                Some((last_seq, summary))
-            })
-            .collect();
+        let Ok(mut ev_stmt) = conn.prepare(
+            "SELECT seq, timestamp, timestamp_ms, session_id, leg, direction, realm, call_id, method_or_status, from_user, to_user, peer_addr, ''
+             FROM sip_traces
+             WHERE session_id = ?1
+             ORDER BY seq ASC",
+        ) else {
+            return Vec::new();
+        };
 
-        summaries.sort_by(|a, b| b.0.cmp(&a.0));
-        summaries.into_iter().take(limit).map(|(_, s)| s).collect()
+        let mut out = Vec::with_capacity(limit);
+        for sid in session_ids {
+            let events: Vec<SipTraceEvent> = ev_stmt
+                .query_map(params![sid], map_trace_row)
+                .map(|it| it.filter_map(Result::ok).collect())
+                .unwrap_or_default();
+            let refs: Vec<&SipTraceEvent> = events.iter().collect();
+            let Some(summary) = build_summary(&refs) else {
+                continue;
+            };
+            if let Some(ref kw) = kind_want
+                && summary.kind != *kw
+            {
+                continue;
+            }
+            if let Some(ref n) = needle
+                && !n.is_empty()
+            {
+                let matched = summary.session_id.to_ascii_lowercase().contains(n)
+                    || summary.from_user.to_ascii_lowercase().contains(n)
+                    || summary.to_user.to_ascii_lowercase().contains(n)
+                    || summary.status.to_ascii_lowercase().contains(n)
+                    || summary.realm.to_ascii_lowercase().contains(n)
+                    || events
+                        .iter()
+                        .any(|e| e.peer_addr.to_ascii_lowercase().contains(n));
+                if !matched {
+                    continue;
+                }
+            }
+            out.push(summary);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
     }
 
-    /// 获取单通通话/注册的完整时序事件（按时间正序排列，供流程图渲染）。
+    /// 获取单通通话/注册的完整时序事件（按 seq 正序，含完整 SIP/SDP 原文）。
     pub fn get_session(&self, session_id: &str) -> Option<SipTraceSessionDetail> {
-        let q = self.events.lock().expect("trace lock");
-        let evs: Vec<&SipTraceEvent> = q.iter().filter(|e| e.session_id == session_id).collect();
-        let summary = build_summary(&evs)?;
-        let events = evs.into_iter().cloned().collect();
+        self.flush();
+        let conn = self.read_conn.lock().expect("trace read lock");
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, timestamp, timestamp_ms, session_id, leg, direction, realm, call_id, method_or_status, from_user, to_user, peer_addr, raw_message
+                 FROM sip_traces
+                 WHERE session_id = ?1
+                 ORDER BY seq ASC",
+            )
+            .ok()?;
+        let events: Vec<SipTraceEvent> = stmt
+            .query_map(params![session_id], map_trace_row)
+            .ok()?
+            .filter_map(Result::ok)
+            .collect();
+        let refs: Vec<&SipTraceEvent> = events.iter().collect();
+        let summary = build_summary(&refs)?;
         Some(SipTraceSessionDetail { summary, events })
     }
+}
+
+fn open_trace_conn(path: &Path) -> anyhow::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(3))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         CREATE TABLE IF NOT EXISTS sip_traces (
+             seq INTEGER PRIMARY KEY AUTOINCREMENT,
+             timestamp TEXT NOT NULL,
+             timestamp_ms INTEGER NOT NULL,
+             session_id TEXT NOT NULL,
+             leg TEXT NOT NULL,
+             direction TEXT NOT NULL,
+             realm TEXT NOT NULL,
+             call_id TEXT NOT NULL,
+             method_or_status TEXT NOT NULL,
+             from_user TEXT NOT NULL,
+             to_user TEXT NOT NULL,
+             peer_addr TEXT NOT NULL,
+             raw_message TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_sip_traces_session_seq ON sip_traces(session_id, seq);
+         CREATE INDEX IF NOT EXISTS idx_sip_traces_ts ON sip_traces(timestamp_ms);",
+    )?;
+    Ok(conn)
+}
+
+fn spawn_writer_thread(mut conn: Connection, mut rx: mpsc::Receiver<WriterCmd>) {
+    let _ = std::thread::Builder::new()
+        .name("rustsbc-trace-writer".into())
+        .spawn(move || {
+            let mut batch: Vec<SipTraceEvent> = Vec::with_capacity(BATCH_MAX_SIZE);
+            let mut last_flush = Instant::now();
+            let mut last_prune = Instant::now();
+
+            loop {
+                match rx.try_recv() {
+                    Ok(WriterCmd::Event(ev)) => {
+                        batch.push(*ev);
+                        if batch.len() >= BATCH_MAX_SIZE {
+                            flush_batch(&mut conn, &mut batch);
+                            last_flush = Instant::now();
+                        }
+                    }
+                    Ok(WriterCmd::Flush(ack)) => {
+                        flush_batch(&mut conn, &mut batch);
+                        last_flush = Instant::now();
+                        let _ = ack.send(());
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        if !batch.is_empty() && last_flush.elapsed() >= BATCH_FLUSH_INTERVAL {
+                            flush_batch(&mut conn, &mut batch);
+                            last_flush = Instant::now();
+                        }
+                        if last_prune.elapsed() >= RETENTION_CHECK_INTERVAL {
+                            prune_old_traces(&conn, DEFAULT_RETENTION_HOURS, DEFAULT_MAX_ROWS);
+                            last_prune = Instant::now();
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        flush_batch(&mut conn, &mut batch);
+                        break;
+                    }
+                }
+            }
+        });
+}
+
+fn flush_batch(conn: &mut Connection, batch: &mut Vec<SipTraceEvent>) {
+    if batch.is_empty() {
+        return;
+    }
+    if let Err(e) = insert_batch_tx(conn, batch) {
+        warn!(error = %e, count = batch.len(), "failed to persist SIP trace batch");
+    }
+    batch.clear();
+}
+
+fn insert_batch_tx(conn: &mut Connection, events: &[SipTraceEvent]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    insert_batch(&tx, events)?;
+    tx.commit()
+}
+
+fn insert_batch(conn: &Connection, events: &[SipTraceEvent]) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO sip_traces (
+            timestamp, timestamp_ms, session_id, leg, direction, realm,
+            call_id, method_or_status, from_user, to_user, peer_addr, raw_message
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?;
+    for ev in events {
+        stmt.execute(params![
+            ev.timestamp,
+            ev.timestamp_ms,
+            ev.session_id,
+            ev.leg,
+            ev.direction,
+            ev.realm,
+            ev.call_id,
+            ev.method_or_status,
+            ev.from_user,
+            ev.to_user,
+            ev.peer_addr,
+            ev.raw_message,
+        ])?;
+    }
+    Ok(())
+}
+
+fn prune_old_traces(conn: &Connection, retention_hours: i64, max_rows: i64) {
+    let cutoff_ms = (Utc::now() - chrono::Duration::hours(retention_hours)).timestamp_millis();
+    let _ = conn.execute(
+        "DELETE FROM sip_traces WHERE timestamp_ms < ?1",
+        params![cutoff_ms],
+    );
+    let _ = conn.execute(
+        "DELETE FROM sip_traces
+         WHERE seq <= COALESCE(
+             (SELECT seq FROM sip_traces ORDER BY seq DESC LIMIT 1 OFFSET ?1),
+             -1
+         )",
+        params![max_rows],
+    );
+}
+
+fn map_trace_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SipTraceEvent> {
+    Ok(SipTraceEvent {
+        seq: r.get::<_, i64>(0)? as u64,
+        timestamp: r.get(1)?,
+        timestamp_ms: r.get(2)?,
+        session_id: r.get(3)?,
+        leg: r.get(4)?,
+        direction: r.get(5)?,
+        realm: r.get(6)?,
+        call_id: r.get(7)?,
+        method_or_status: r.get(8)?,
+        from_user: r.get(9)?,
+        to_user: r.get(10)?,
+        peer_addr: r.get(11)?,
+        raw_message: r.get(12)?,
+    })
+}
+
+fn bind_hep_sock() -> Option<UdpSocket> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let _ = s.set_nonblocking(true);
+    Some(s)
 }
 
 fn build_summary(evs: &[&SipTraceEvent]) -> Option<SipTraceSessionSummary> {
@@ -285,7 +564,6 @@ fn build_summary(evs: &[&SipTraceEvent]) -> Option<SipTraceSessionSummary> {
         "other"
     };
 
-    // 选择最具代表性的状态（优先结束/应答/错误码，其次最新事件）
     let status = evs
         .iter()
         .rev()
@@ -397,58 +675,65 @@ mod tests {
     }
 
     #[test]
-    fn trace_groups_leg_a_and_leg_b_into_single_session() {
-        let buf = SipTraceBuffer::new();
-        buf.bind_call_id("leg-b-cid", "leg-a-cid");
-        buf.record(
-            "leg-a-cid",
-            "A",
-            "in",
-            "lan",
-            "leg-a-cid",
-            "INVITE",
-            "1001",
-            "1002",
-            "127.0.0.1:50001",
-            "INVITE A".into(),
-        );
-        buf.record(
-            "leg-a-cid",
-            "B",
-            "out",
-            "lan",
-            "leg-b-cid",
-            "INVITE",
-            "1001",
-            "1002",
-            "127.0.0.1:50002",
-            "INVITE B".into(),
-        );
-        let (sid, is_b) = buf.resolve_session("leg-b-cid");
-        assert_eq!(sid, "leg-a-cid");
-        assert!(is_b);
-        buf.record(
-            &sid,
-            "B",
-            "in",
-            "lan",
-            "leg-b-cid",
-            "BYE",
-            "1002",
-            "1001",
-            "127.0.0.1:50002",
-            "BYE B".into(),
-        );
+    fn trace_persists_to_sqlite_and_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace_db = dir.path().join("traces.db");
+        {
+            let buf = SipTraceBuffer::open(&trace_db).unwrap();
+            buf.bind_call_id("leg-b-cid", "leg-a-cid");
+            buf.record(
+                "leg-a-cid",
+                "A",
+                "in",
+                "lan",
+                "leg-a-cid",
+                "INVITE",
+                "1001",
+                "1002",
+                "127.0.0.1:50001",
+                "INVITE A".into(),
+            );
+            buf.record(
+                "leg-a-cid",
+                "B",
+                "out",
+                "lan",
+                "leg-b-cid",
+                "INVITE",
+                "1001",
+                "1002",
+                "127.0.0.1:50002",
+                "INVITE B".into(),
+            );
+            let (sid, is_b) = buf.resolve_session("leg-b-cid");
+            assert_eq!(sid, "leg-a-cid");
+            assert!(is_b);
+            buf.record(
+                &sid,
+                "B",
+                "in",
+                "lan",
+                "leg-b-cid",
+                "BYE",
+                "1002",
+                "1001",
+                "127.0.0.1:50002",
+                "BYE B".into(),
+            );
+            buf.flush();
+        }
 
-        let sessions = buf.list_sessions(None, Some("call"), 20);
+        // 模拟进程重启：重新打开 traces.db，所有历史会话与明细完整保留
+        let reopened = SipTraceBuffer::open(&trace_db).unwrap();
+        let sessions = reopened.list_sessions(None, Some("call"), 20);
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].event_count, 3);
         assert_eq!(sessions[0].status, "BYE");
         assert_eq!(sessions[0].legs, vec!["A", "B"]);
 
-        let detail = buf.get_session("leg-a-cid").unwrap();
+        let detail = reopened.get_session("leg-a-cid").unwrap();
         assert_eq!(detail.events.len(), 3);
-        assert_eq!(detail.events[0].method_or_status, "INVITE");
-        assert_eq!(detail.events[2].method_or_status, "BYE");
+        assert_eq!(detail.events[0].raw_message, "INVITE A");
+        assert_eq!(detail.events[2].raw_message, "BYE B");
     }
 }

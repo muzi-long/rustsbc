@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::config::RuntimeConfig;
 use crate::state::AppState;
-use crate::storage::random_token;
+use crate::storage::{Storage, random_token};
 use crate::webhook::{self, RegisterEventPayload};
 
 const NONCE_TTL: Duration = Duration::from_secs(120);
@@ -54,11 +54,49 @@ pub struct LocationStore {
     bindings: Mutex<HashMap<String, Vec<LocationBinding>>>,
     nonces: Mutex<HashMap<String, Instant>>,
     auth_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    storage: Option<Arc<Storage>>,
 }
 
 impl LocationStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 绑定持久化存储并自动从 SQLite 恢复未过期的在线注册记录。
+    pub fn with_storage(storage: Arc<Storage>) -> Self {
+        let mut map: HashMap<String, Vec<LocationBinding>> = HashMap::new();
+        match storage.load_active_locations() {
+            Ok(rows) => {
+                let count = rows.len();
+                for b in rows {
+                    map.entry(b.username.clone()).or_default().push(b);
+                }
+                if count > 0 {
+                    info!(
+                        restored = count,
+                        "restored active SIP registrations from SQLite"
+                    );
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to restore SIP registrations from SQLite");
+            }
+        }
+        Self {
+            bindings: Mutex::new(map),
+            nonces: Mutex::new(HashMap::new()),
+            auth_failures: Mutex::new(HashMap::new()),
+            storage: Some(storage),
+        }
+    }
+
+    pub fn total_count(&self) -> usize {
+        self.bindings
+            .lock()
+            .expect("location lock")
+            .values()
+            .map(Vec::len)
+            .sum()
     }
 
     pub fn issue_nonce(&self) -> String {
@@ -101,22 +139,32 @@ impl LocationStore {
 
     pub fn upsert(&self, binding: LocationBinding, max_contacts: u32) -> usize {
         let now = Utc::now();
-        let mut map = self.bindings.lock().expect("location lock");
-        let list = map.entry(binding.username.clone()).or_default();
-        list.retain(|b| b.expires_at > now);
-        if let Some(existing) = list
-            .iter_mut()
-            .find(|b| b.contact_uri == binding.contact_uri || b.target_addr == binding.target_addr)
-        {
-            *existing = binding;
-        } else {
-            list.push(binding);
-            let max = max_contacts.max(1) as usize;
-            while list.len() > max {
-                list.remove(0);
+        let username = binding.username.clone();
+        let (total, user_snapshot) = {
+            let mut map = self.bindings.lock().expect("location lock");
+            let list = map.entry(username.clone()).or_default();
+            list.retain(|b| b.expires_at > now);
+            if let Some(existing) = list.iter_mut().find(|b| {
+                b.contact_uri == binding.contact_uri || b.target_addr == binding.target_addr
+            }) {
+                *existing = binding;
+            } else {
+                list.push(binding);
+                let max = max_contacts.max(1) as usize;
+                while list.len() > max {
+                    list.remove(0);
+                }
             }
+            let snap = list.clone();
+            let total = map.values().map(Vec::len).sum();
+            (total, snap)
+        };
+        if let Some(ref storage) = self.storage
+            && let Err(e) = storage.replace_user_locations(&username, &user_snapshot)
+        {
+            warn!(%username, error = %e, "failed to persist SIP location binding");
         }
-        map.values().map(Vec::len).sum()
+        total
     }
 
     pub fn unregister(
@@ -125,19 +173,30 @@ impl LocationStore {
         contact_uri: Option<&str>,
         target_addr: Option<SocketAddr>,
     ) -> usize {
-        let mut map = self.bindings.lock().expect("location lock");
-        if let Some(list) = map.get_mut(username) {
-            match contact_uri {
-                Some(uri) if uri.trim() != "*" => list.retain(|b| {
-                    b.contact_uri != uri && target_addr.is_none_or(|addr| b.target_addr != addr)
-                }),
-                _ => list.clear(),
+        let (total, user_snapshot) = {
+            let mut map = self.bindings.lock().expect("location lock");
+            let mut snap = Vec::new();
+            if let Some(list) = map.get_mut(username) {
+                match contact_uri {
+                    Some(uri) if uri.trim() != "*" => list.retain(|b| {
+                        b.contact_uri != uri && target_addr.is_none_or(|addr| b.target_addr != addr)
+                    }),
+                    _ => list.clear(),
+                }
+                snap = list.clone();
+                if list.is_empty() {
+                    map.remove(username);
+                }
             }
-            if list.is_empty() {
-                map.remove(username);
-            }
+            let total = map.values().map(Vec::len).sum();
+            (total, snap)
+        };
+        if let Some(ref storage) = self.storage
+            && let Err(e) = storage.replace_user_locations(username, &user_snapshot)
+        {
+            warn!(%username, error = %e, "failed to persist SIP unregister");
         }
-        map.values().map(Vec::len).sum()
+        total
     }
 
     pub fn lookup(&self, username: &str) -> Vec<LocationBinding> {
@@ -155,37 +214,76 @@ impl LocationStore {
     }
 
     pub fn kick(&self, binding_id: &str) -> (bool, usize) {
-        let mut map = self.bindings.lock().expect("location lock");
-        let mut removed = false;
-        map.retain(|_, list| {
-            let before = list.len();
-            list.retain(|b| b.id != binding_id);
-            if list.len() != before {
-                removed = true;
-            }
-            !list.is_empty()
-        });
-        let total = map.values().map(Vec::len).sum();
+        let (removed, total) = {
+            let mut map = self.bindings.lock().expect("location lock");
+            let mut removed = false;
+            map.retain(|_, list| {
+                let before = list.len();
+                list.retain(|b| b.id != binding_id);
+                if list.len() != before {
+                    removed = true;
+                }
+                !list.is_empty()
+            });
+            let total = map.values().map(Vec::len).sum();
+            (removed, total)
+        };
+        if removed
+            && let Some(ref storage) = self.storage
+            && let Err(e) = storage.delete_location(binding_id)
+        {
+            warn!(%binding_id, error = %e, "failed to delete kicked SIP location");
+        }
         (removed, total)
     }
 
     pub fn prune_expired(&self) -> usize {
         let now = Utc::now();
-        let mut map = self.bindings.lock().expect("location lock");
-        map.retain(|_, list| {
-            list.retain(|b| b.expires_at > now);
-            !list.is_empty()
-        });
-        map.values().map(Vec::len).sum()
+        let (remaining, changed) = {
+            let mut map = self.bindings.lock().expect("location lock");
+            let mut changed = false;
+            map.retain(|_, list| {
+                let before = list.len();
+                list.retain(|b| b.expires_at > now);
+                if list.len() != before {
+                    changed = true;
+                }
+                !list.is_empty()
+            });
+            (map.values().map(Vec::len).sum(), changed)
+        };
+        if changed
+            && let Some(ref storage) = self.storage
+            && let Err(e) = storage.delete_expired_locations(now.timestamp_millis())
+        {
+            warn!(error = %e, "failed to prune expired SIP locations from SQLite");
+        }
+        remaining
     }
 
     pub fn prune_missing_realms(&self, active_realms: &HashSet<String>) -> usize {
-        let mut map = self.bindings.lock().expect("location lock");
-        map.retain(|_, list| {
-            list.retain(|b| active_realms.contains(&b.realm));
-            !list.is_empty()
-        });
-        map.values().map(Vec::len).sum()
+        let (remaining, removed_ids) = {
+            let mut map = self.bindings.lock().expect("location lock");
+            let mut removed_ids = Vec::new();
+            map.retain(|_, list| {
+                list.retain(|b| {
+                    let keep = active_realms.contains(&b.realm);
+                    if !keep {
+                        removed_ids.push(b.id.clone());
+                    }
+                    keep
+                });
+                !list.is_empty()
+            });
+            (map.values().map(Vec::len).sum(), removed_ids)
+        };
+        if !removed_ids.is_empty()
+            && let Some(ref storage) = self.storage
+            && let Err(e) = storage.delete_locations_by_ids(&removed_ids)
+        {
+            warn!(error = %e, "failed to prune removed-realm SIP locations from SQLite");
+        }
+        remaining
     }
 
     pub fn list_all(&self) -> Vec<RegistrationSnapshot> {
@@ -639,5 +737,63 @@ mod tests {
         let (kicked, total) = store.kick("b2");
         assert!(kicked);
         assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn location_store_persists_across_restart_and_skips_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("loc_test.db");
+        let now = Utc::now();
+
+        {
+            let storage = Arc::new(Storage::open(&db).unwrap());
+            let store = LocationStore::with_storage(storage);
+            store.upsert(
+                LocationBinding {
+                    id: "active-1".into(),
+                    username: "1001".into(),
+                    realm: "lan".into(),
+                    contact_uri: "sip:1001@127.0.0.1:5061".into(),
+                    target_addr: "127.0.0.1:5061".parse().unwrap(),
+                    transport: Some("udp".into()),
+                    user_agent: "MicroSIP".into(),
+                    registered_at: now,
+                    expires_at: now + chrono::Duration::seconds(300),
+                },
+                3,
+            );
+            store.upsert(
+                LocationBinding {
+                    id: "expired-1".into(),
+                    username: "1002".into(),
+                    realm: "lan".into(),
+                    contact_uri: "sip:1002@127.0.0.1:5062".into(),
+                    target_addr: "127.0.0.1:5062".parse().unwrap(),
+                    transport: Some("udp".into()),
+                    user_agent: "Linphone".into(),
+                    registered_at: now - chrono::Duration::seconds(600),
+                    expires_at: now - chrono::Duration::seconds(10),
+                },
+                3,
+            );
+        }
+
+        // 模拟进程重启：仅未过期的 1001 应被恢复
+        let storage2 = Arc::new(Storage::open(&db).unwrap());
+        let restored = LocationStore::with_storage(storage2);
+        assert_eq!(restored.total_count(), 1);
+        let list = restored.lookup("1001");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "active-1");
+        assert!(restored.lookup("1002").is_empty());
+
+        // 踢下线后再次重启，应保持已删除
+        let (kicked, total) = restored.kick("active-1");
+        assert!(kicked);
+        assert_eq!(total, 0);
+
+        let storage3 = Arc::new(Storage::open(&db).unwrap());
+        let restored2 = LocationStore::with_storage(storage3);
+        assert_eq!(restored2.total_count(), 0);
     }
 }

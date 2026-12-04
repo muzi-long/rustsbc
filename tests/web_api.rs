@@ -239,3 +239,139 @@ async fn health_login_preset_and_accounts_flow() {
     .unwrap();
     assert!(metrics_text.contains("rustsbc_active_calls"));
 }
+
+#[tokio::test]
+async fn restart_preserves_registrations_and_grouped_traces() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("restart_test.db");
+    let auth = AuthBootstrap {
+        initial_username: "admin".into(),
+        initial_password: "test-password".into(),
+        jwt_secret: "test-jwt-secret".into(),
+    };
+
+    // 第一次启动：写入 1 条在线注册 + 1 通含 A/B 腿的通话信令追踪
+    {
+        let storage = Arc::new(Storage::open(&db_path).unwrap());
+        let init = storage.bootstrap(&auth).unwrap();
+        let state = Arc::new(AppState::new(
+            init.runtime_config,
+            init.active_revision,
+            storage,
+            init.jwt_secret,
+        ));
+        let now = chrono::Utc::now();
+        state.locations.upsert(
+            rustsbc::sip::registrar::LocationBinding {
+                id: "reg-1001".into(),
+                username: "1001".into(),
+                realm: "lan".into(),
+                contact_uri: "sip:1001@127.0.0.1:5071".into(),
+                target_addr: "127.0.0.1:5071".parse().unwrap(),
+                transport: Some("udp".into()),
+                user_agent: "TestPhone".into(),
+                registered_at: now,
+                expires_at: now + chrono::Duration::seconds(300),
+            },
+            3,
+        );
+        state.traces.record(
+            "call-persist-1",
+            "A",
+            "in",
+            "lan",
+            "call-persist-1",
+            "INVITE",
+            "1001",
+            "1002",
+            "127.0.0.1:5071",
+            "INVITE sip:1002@127.0.0.1 SIP/2.0\r\n\r\n".into(),
+        );
+        state.traces.record(
+            "call-persist-1",
+            "B",
+            "out",
+            "lan",
+            "call-persist-1-b",
+            "INVITE",
+            "1001",
+            "1002",
+            "127.0.0.1:5072",
+            "INVITE sip:1002@127.0.0.1:5072 SIP/2.0\r\n\r\n".into(),
+        );
+        state.traces.flush();
+    }
+
+    // 确认独立 traces.db 已在同目录生成
+    assert!(dir.path().join("traces.db").exists());
+
+    // 第二次启动（模拟重启）：注册状态与合并信令追踪均完整保留
+    let storage2 = Arc::new(Storage::open(&db_path).unwrap());
+    let init2 = storage2.bootstrap(&auth).unwrap();
+    let state2 = Arc::new(AppState::new(
+        init2.runtime_config,
+        init2.active_revision,
+        storage2,
+        init2.jwt_secret,
+    ));
+    assert_eq!(state2.status().metrics.active_registrations, 1);
+
+    let app = web::build_router(state2);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": "admin",
+                        "password": "test-password"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let token = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let reg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/registrations")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let regs: serde_json::Value =
+        serde_json::from_slice(&reg_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(regs.as_array().unwrap().len(), 1);
+    assert_eq!(regs[0]["username"], "1001");
+
+    let trace_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/traces/sessions?kind=call")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let sessions: serde_json::Value =
+        serde_json::from_slice(&trace_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+    assert_eq!(sessions[0]["session_id"], "call-persist-1");
+    assert_eq!(sessions[0]["event_count"], 2);
+}

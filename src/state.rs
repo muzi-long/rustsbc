@@ -117,12 +117,18 @@ impl AppState {
         if let Ok(bans) = storage.list_bans() {
             guard.sync_bans(&bans);
         }
+        let traces = SipTraceBuffer::open_beside(storage.db_path()).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "open traces.db failed, falling back to in-memory trace db");
+            SipTraceBuffer::in_memory()
+        });
+        let locations = Arc::new(LocationStore::with_storage(storage.clone()));
+        let restored_regs = locations.total_count() as u64;
         Self {
             config: SharedConfig::new(initial_config),
             storage,
             guard,
-            locations: Arc::new(LocationStore::new()),
-            traces: Arc::new(SipTraceBuffer::new()),
+            locations,
+            traces: Arc::new(traces),
             peer_health: Arc::new(PeerHealthTable::new()),
             jwt_secret,
             started_at: Utc::now(),
@@ -130,7 +136,7 @@ impl AppState {
             draining: AtomicBool::new(false),
             active_calls: AtomicU64::new(0),
             total_calls: AtomicU64::new(0),
-            active_registrations: AtomicU64::new(0),
+            active_registrations: AtomicU64::new(restored_regs),
             blocked_packets: AtomicU64::new(0),
             calls: Mutex::new(HashMap::new()),
             tls_listeners: Mutex::new(Vec::new()),
