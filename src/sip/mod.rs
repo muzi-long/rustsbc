@@ -13,13 +13,14 @@ use arc_swap::ArcSwap;
 use rsipstack::EndpointBuilder;
 use rsipstack::dialog::dialog::Dialog;
 use rsipstack::dialog::dialog_layer::DialogLayer;
-use rsipstack::sip::prelude::HeadersExt;
-use rsipstack::sip::{Header, Method, StatusCode};
+use rsipstack::sip::prelude::{HeadersExt, ToTypedHeader};
+use rsipstack::sip::{Header, Host, Method, SipMessage, StatusCode};
+use rsipstack::transaction::endpoint::MessageInspector;
 use rsipstack::transaction::{Endpoint, TransactionReceiver};
 use rsipstack::transport::udp::UdpConnection;
 use rsipstack::transport::{
-    SipConnection, TcpListenerConnection, TlsConfig, TlsListenerConnection, TransportLayer,
-    WebSocketListenerConnection,
+    SipAddr, SipConnection, TcpListenerConnection, TlsConfig, TlsListenerConnection,
+    TransportLayer, WebSocketListenerConnection,
 };
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
@@ -79,7 +80,7 @@ impl RealmRuntime {
         SocketAddr::new(ip, self.local_addr.port())
     }
 
-    async fn bind(cfg: &RealmConfig, state: &AppState) -> Result<Self> {
+    async fn bind(cfg: &RealmConfig, state: &Arc<AppState>) -> Result<Self> {
         let cancel = CancellationToken::new();
         let transport_layer = TransportLayer::new(cancel.clone());
 
@@ -174,10 +175,17 @@ impl RealmRuntime {
             None => None,
         };
 
+        let inspector = SbcMessageInspector {
+            state: state.clone(),
+            realm_name: cfg.name.clone(),
+            local_addr,
+            explicit_sip_advertise: external,
+        };
         let endpoint = EndpointBuilder::new()
             .with_cancel_token(cancel.clone())
             .with_transport_layer(transport_layer)
             .with_user_agent("RustSBC/0.1")
+            .with_inspector(Box::new(inspector))
             .build();
         let dialog_layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
         let ports = Arc::new(PortAllocator::new(
@@ -224,6 +232,160 @@ fn probe_local_ip_for(peer_ip: Option<IpAddr>) -> Option<IpAddr> {
     let sock = std::net::UdpSocket::bind(bind_addr).ok()?;
     sock.connect(SocketAddr::new(target_ip, 5060)).ok()?;
     Some(sock.local_addr().ok()?.ip())
+}
+
+/// 传输层真实 SIP 报文拦截器：
+/// 1. 在 `0.0.0.0` 绑定且未配置显式 `sip_advertise` 时，将出向顶层 `Via` 修正为对端可达的真实出向本机 IP（避免回环/跨网段泄露无关网卡 IP）；
+/// 2. 完整抓取真实收发的每一条 SIP/SDP 报文（含 INVITE/180/200/ACK/BYE/CANCEL/REGISTER/401/481 等）写入异步 `traces.db`。
+struct SbcMessageInspector {
+    state: Arc<AppState>,
+    realm_name: String,
+    local_addr: SocketAddr,
+    explicit_sip_advertise: Option<SocketAddr>,
+}
+
+impl SbcMessageInspector {
+    fn record_wire(&self, msg: &SipMessage, direction: &str, peer: Option<&SipAddr>) {
+        let (method_or_status, cseq_method, call_id, from_user, to_user, is_options_ping) =
+            match msg {
+                SipMessage::Request(req) => {
+                    let in_dialog = req
+                        .to_header()
+                        .ok()
+                        .and_then(|t| t.tag().ok().flatten())
+                        .is_some();
+                    let call_id = req
+                        .call_id_header()
+                        .map(|c| c.value().to_string())
+                        .unwrap_or_default();
+                    let from_u = req
+                        .from_header()
+                        .ok()
+                        .and_then(|h| h.uri().ok())
+                        .and_then(|u| u.user().map(ToString::to_string))
+                        .unwrap_or_default();
+                    let to_u = req
+                        .to_header()
+                        .ok()
+                        .and_then(|h| h.uri().ok())
+                        .and_then(|u| u.user().map(ToString::to_string))
+                        .unwrap_or_default();
+                    (
+                        req.method.to_string(),
+                        Some(req.method),
+                        call_id,
+                        from_u,
+                        to_u,
+                        req.method == Method::Options && !in_dialog,
+                    )
+                }
+                SipMessage::Response(resp) => {
+                    let cseq_method = resp.cseq_header().ok().and_then(|c| c.method().ok());
+                    let call_id = resp
+                        .call_id_header()
+                        .map(|c| c.value().to_string())
+                        .unwrap_or_default();
+                    let from_u = resp
+                        .from_header()
+                        .ok()
+                        .and_then(|h| h.uri().ok())
+                        .and_then(|u| u.user().map(ToString::to_string))
+                        .unwrap_or_default();
+                    let to_u = resp
+                        .to_header()
+                        .ok()
+                        .and_then(|h| h.uri().ok())
+                        .and_then(|u| u.user().map(ToString::to_string))
+                        .unwrap_or_default();
+                    let base = resp.status_code.to_string();
+                    let label = match cseq_method {
+                        Some(Method::Bye) => format!("{base} (BYE)"),
+                        Some(Method::Cancel) => format!("{base} (CANCEL)"),
+                        _ => base,
+                    };
+                    (
+                        label,
+                        cseq_method,
+                        call_id,
+                        from_u,
+                        to_u,
+                        cseq_method == Some(Method::Options),
+                    )
+                }
+            };
+
+        if is_options_ping || call_id.is_empty() {
+            return;
+        }
+
+        let (session_id, is_leg_b) = self.state.traces.resolve_session(&call_id);
+        let leg = if cseq_method == Some(Method::Register) {
+            "REG"
+        } else if is_leg_b {
+            "B"
+        } else {
+            "A"
+        };
+
+        let peer_str = peer
+            .map(|a| a.addr.to_string())
+            .or_else(|| match msg {
+                SipMessage::Request(req) => extract_source_addr(req).map(|a| a.to_string()),
+                SipMessage::Response(_) => None,
+            })
+            .unwrap_or_else(|| "unknown".into());
+
+        let hep_target = self.state.config.load().hep_target.clone();
+        self.state.traces.record_with_hep(
+            &session_id,
+            leg,
+            direction,
+            &self.realm_name,
+            &call_id,
+            &method_or_status,
+            &from_user,
+            &to_user,
+            &peer_str,
+            msg.to_string(),
+            hep_target.as_deref(),
+        );
+    }
+}
+
+impl MessageInspector for SbcMessageInspector {
+    fn before_send(&self, mut msg: SipMessage, dest: Option<&SipAddr>) -> SipMessage {
+        if self.explicit_sip_advertise.is_none()
+            && self.local_addr.ip().is_unspecified()
+            && let SipMessage::Request(ref mut req) = msg
+        {
+            let dest_ip = dest
+                .and_then(|d| d.get_socketaddr().ok())
+                .map(|a| a.ip())
+                .or(match req.uri.host_with_port.host {
+                    Host::IpAddr(ip) => Some(ip),
+                    _ => None,
+                });
+            if let Some(egress_ip) = probe_local_ip_for(dest_ip)
+                && let Ok(via_hdr) = req.via_header_mut()
+                && let Ok(mut typed_via) = via_hdr.typed()
+                && typed_via.uri.host_with_port.host != Host::IpAddr(egress_ip)
+            {
+                typed_via.uri.host_with_port.host = Host::IpAddr(egress_ip);
+                let _ = via_hdr.update_first_value(|_| Ok(typed_via.into()));
+            }
+        }
+        self.record_wire(&msg, "out", dest);
+        msg
+    }
+
+    fn after_received(&self, msg: SipMessage, from: Option<&SipAddr>) -> SipMessage {
+        // rsipstack 在接收入口传 Some(from)，在内部 inform_tu_response 时再传 None；
+        // 仅记录 Some(from) 避免响应重复入库并保留真实传输层源地址。
+        if from.is_some() {
+            self.record_wire(&msg, "in", from);
+        }
+        msg
+    }
 }
 
 /// 多 Realm SIP/B2BUA/Registrar 运行引擎（支持配置变更时自动热重建 Realm 监听器）。
@@ -381,51 +543,6 @@ async fn incoming_loop(
         let cfg = ctx.state.config.load();
         let src_addr = extract_source_addr(&tx.original);
         let src_ip = src_addr.map(|a| a.ip());
-
-        if method != Method::Options {
-            let call_id = tx
-                .original
-                .call_id_header()
-                .map(|c| c.value().to_string())
-                .unwrap_or_default();
-            let from_u = tx
-                .original
-                .from_header()
-                .ok()
-                .and_then(|h| h.uri().ok())
-                .and_then(|u| u.user().map(ToString::to_string))
-                .unwrap_or_default();
-            let to_u = tx
-                .original
-                .to_header()
-                .ok()
-                .and_then(|h| h.uri().ok())
-                .and_then(|u| u.user().map(ToString::to_string))
-                .unwrap_or_default();
-            let (session_id, is_leg_b) = ctx.state.traces.resolve_session(&call_id);
-            let leg = if method == Method::Register {
-                "REG"
-            } else if is_leg_b {
-                "B"
-            } else {
-                "A"
-            };
-            ctx.state.traces.record_with_hep(
-                &session_id,
-                leg,
-                "in",
-                &realm.name,
-                &call_id,
-                &method.to_string(),
-                &from_u,
-                &to_u,
-                &src_addr
-                    .map(|a| a.to_string())
-                    .unwrap_or_else(|| "unknown".into()),
-                tx.original.to_string(),
-                cfg.hep_target.as_deref(),
-            );
-        }
 
         if !in_dialog
             && method != Method::Ack

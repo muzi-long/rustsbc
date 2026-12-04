@@ -7,6 +7,7 @@ use rsipstack::dialog::dialog::{Dialog, DialogState};
 use rsipstack::dialog::dialog_layer::DialogLayer;
 use rsipstack::dialog::invitation::InviteOption;
 use rsipstack::dialog::registration::Registration;
+use rsipstack::sip::prelude::HeadersExt;
 use rsipstack::sip::{Header, Method, Uri};
 use rsipstack::transport::TransportLayer;
 use rsipstack::transport::udp::UdpConnection;
@@ -488,7 +489,59 @@ async fn hot_rebind_preset_to_lan_only_and_1001_calls_1002() {
     .await
     .expect("1002 -> 1001 INVITE timed out")
     .expect("1002 -> 1001 INVITE failed");
-    assert_eq!(u16::from(resp.unwrap().status_code), 200);
-    let _ = dlg.bye().await;
+    let ok_resp = resp.unwrap();
+    assert_eq!(u16::from(ok_resp.status_code.clone()), 200);
+    // 验证 A 腿 200 OK 的 Contact 使用对端可达回环 IP（不泄露本机局域网网卡 IP）
+    let contact_str = ok_resp.contact_header().unwrap().value().to_string();
+    assert!(
+        contact_str.contains("127.0.0.1:"),
+        "expected loopback Contact on A-leg 200 OK, got: {contact_str}"
+    );
+    dlg.bye().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // 校验传输层抓包完整性：必须包含 ACK 与 BYE 及 200 OK (BYE)，且 B 腿出向 Via 不泄露 LAN IP、无重复状态码
+    let call_sessions = state.traces.list_sessions(None, Some("call"), 10);
+    assert_eq!(call_sessions.len(), 1);
+    let detail = state
+        .traces
+        .get_session(&call_sessions[0].session_id)
+        .unwrap();
+    assert!(
+        detail.events.iter().any(|e| e.method_or_status == "ACK"),
+        "wire trace must capture ACK"
+    );
+    assert!(
+        detail
+            .events
+            .iter()
+            .any(|e| e.leg == "B" && e.direction == "out" && e.method_or_status == "BYE"),
+        "wire trace must capture B-leg outbound BYE"
+    );
+    assert!(
+        detail
+            .events
+            .iter()
+            .any(|e| e.leg == "B" && e.direction == "in" && e.method_or_status == "200 OK (BYE)"),
+        "wire trace must capture B-leg 200 OK (BYE)"
+    );
+    assert!(
+        !detail
+            .events
+            .iter()
+            .any(|e| e.method_or_status.starts_with("200 200")
+                || e.method_or_status.starts_with("180 180")),
+        "status code must not be duplicated"
+    );
+    let b_inv = detail
+        .events
+        .iter()
+        .find(|e| e.leg == "B" && e.direction == "out" && e.method_or_status == "INVITE")
+        .expect("B-leg INVITE missing");
+    assert!(
+        b_inv.raw_message.contains("Via: SIP/2.0/UDP 127.0.0.1:"),
+        "B-leg INVITE Via should use loopback egress IP, got:\n{}",
+        b_inv.raw_message
+    );
     sbc.stop();
 }

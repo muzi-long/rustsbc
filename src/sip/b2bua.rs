@@ -124,18 +124,6 @@ pub async fn handle_inbound_invite(
             let bindings = ctx.state.locations.lookup(&callee);
             if bindings.is_empty() {
                 info!(%call_id_a, %caller, %callee, "callee not registered -> 404");
-                ctx.state.traces.record(
-                    &call_id_a,
-                    "A",
-                    "out",
-                    &inbound_realm.name,
-                    &call_id_a,
-                    "404 Not Found",
-                    &caller,
-                    &callee,
-                    &src_ip.map(|i| i.to_string()).unwrap_or_default(),
-                    "SIP/2.0 404 Not Found (callee not registered)\r\n".into(),
-                );
                 tokio::spawn(async move {
                     tx.reply(StatusCode::NotFound).await.ok();
                 });
@@ -200,18 +188,6 @@ pub async fn handle_inbound_invite(
                 %callee,
                 "no route matched -> 404"
             );
-            ctx.state.traces.record(
-                &call_id_a,
-                "A",
-                "out",
-                &inbound_realm.name,
-                &call_id_a,
-                "404 Not Found",
-                &caller,
-                &callee,
-                &src_ip.map(|i| i.to_string()).unwrap_or_default(),
-                "SIP/2.0 404 Not Found (no route matched)\r\n".into(),
-            );
             tokio::spawn(async move {
                 tx.reply(StatusCode::NotFound).await.ok();
             });
@@ -236,11 +212,29 @@ pub async fn handle_inbound_invite(
         }
     };
 
+    // 显式构造对端可达的 A 腿 Contact，避免 0.0.0.0 绑定时在 200 OK 中泄露无关网卡 IP
+    let leg_a_transport = tx
+        .original
+        .via_header()
+        .ok()
+        .and_then(|v| rsipstack::transport::SipConnection::parse_target_from_via(v).ok())
+        .map(|(t, _)| t.to_string().to_ascii_lowercase());
+    let leg_a_sip_addr = inbound_realm.sip_advertise_for(src_ip);
+    let leg_a_contact_str = match leg_a_transport.as_deref() {
+        Some(tr) if !tr.is_empty() && tr != "udp" => {
+            format!("sip:rustsbc@{leg_a_sip_addr};transport={tr}")
+        }
+        _ => format!("sip:rustsbc@{leg_a_sip_addr}"),
+    };
+    let leg_a_contact = Uri::try_from(leg_a_contact_str.as_str()).ok();
+
     let (leg_a_tx, leg_a_rx) = inbound_realm.dialog_layer.new_dialog_state_channel();
-    let leg_a = match inbound_realm
-        .dialog_layer
-        .get_or_create_server_invite(&tx, leg_a_tx, None, None)
-    {
+    let leg_a = match inbound_realm.dialog_layer.get_or_create_server_invite(
+        &tx,
+        leg_a_tx,
+        None,
+        leg_a_contact,
+    ) {
         Ok(d) => d,
         Err(e) => {
             warn!(%call_id_a, error = %e, "failed to create leg A server dialog");
@@ -299,6 +293,7 @@ pub async fn handle_inbound_invite(
         "b2bua call started"
     );
 
+    let _ = cfg;
     tokio::spawn(async move {
         let outcome = run_b2bua_session(
             ctx.clone(),
@@ -314,7 +309,6 @@ pub async fn handle_inbound_invite(
             inbound_is_webrtc,
             parsed_offer_a,
             candidates,
-            cfg.hep_target.clone(),
             hangup_token,
         )
         .await;
@@ -367,14 +361,10 @@ async fn run_b2bua_session(
     inbound_is_webrtc: bool,
     parsed_offer_a: Option<sdp::ParsedSdp>,
     candidates: Vec<ResolvedCandidate>,
-    hep_target: Option<String>,
     hangup_token: CancellationToken,
 ) -> SessionOutcome {
     let mut last_realm = candidates[0].outbound_realm.clone();
     let mut last_status = StatusCode::ServiceUnavailable;
-    let leg_a_peer = leg_a_src_ip
-        .map(|i| i.to_string())
-        .unwrap_or_else(|| "caller".into());
     let leg_a_adv_ip = inbound_realm.rtp_advertise_for(
         parsed_offer_a
             .as_ref()
@@ -475,8 +465,14 @@ async fn run_b2bua_session(
         };
 
         // 2. 构造 B 腿 INVITE（独立 Call-ID/Tag/Contact + 可选 401/407 凭据 + Header 改写规则）
-        let from_host = outbound_realm.sip_advertise_for(target_ip).to_string();
-        let caller_uri = match Uri::try_from(format!("sip:{caller}@{from_host}").as_str()) {
+        let from_addr = outbound_realm.sip_advertise_for(target_ip);
+        let from_host = from_addr.to_string();
+        let caller_uri_str = if from_addr.port() == 5060 {
+            format!("sip:{caller}@{}", from_addr.ip())
+        } else {
+            format!("sip:{caller}@{from_host}")
+        };
+        let caller_uri = match Uri::try_from(caller_uri_str.as_str()) {
             Ok(u) => u,
             Err(e) => {
                 warn!(%session_id, error = %e, "invalid caller URI");
@@ -529,23 +525,6 @@ async fn run_b2bua_session(
             ..Default::default()
         };
 
-        ctx.state.traces.record_with_hep(
-            &call_id_a,
-            "B",
-            "out",
-            &outbound_realm.name,
-            &call_id_b,
-            "INVITE",
-            &caller,
-            &callee,
-            &cand.target,
-            format!(
-                "INVITE {callee_uri_str} SIP/2.0\r\nCall-ID: {call_id_b}\r\nFrom: sip:{caller}@{from_host}\r\nTo: {callee_uri_str}\r\n\r\n{}",
-                b_offer_sdp.as_deref().unwrap_or("")
-            ),
-            hep_target.as_deref(),
-        );
-
         let (leg_b_tx, mut leg_b_rx) = outbound_realm.dialog_layer.new_dialog_state_channel();
         let dl_b = outbound_realm.dialog_layer.clone();
         let invite_fut = tokio::spawn(async move { dl_b.do_invite(invite_opt, leg_b_tx).await });
@@ -578,37 +557,11 @@ async fn run_b2bua_session(
                             }
                             DialogState::Early(id, resp) => {
                                 leg_b_id = Some(id);
-                                let early_code = u16::from(resp.status_code.clone());
-                                ctx.state.traces.record_with_hep(
-                                    &call_id_a,
-                                    "B",
-                                    "in",
-                                    &outbound_realm.name,
-                                    &call_id_b,
-                                    &format!("{early_code} {}", resp.status_code),
-                                    &caller,
-                                    &callee,
-                                    &cand.target,
-                                    resp.to_string(),
-                                    hep_target.as_deref(),
-                                );
                                 forward_early_media(
                                     &leg_a,
                                     leg_a_adv_ip,
                                     &session_media,
                                     &resp,
-                                );
-                                ctx.state.traces.record(
-                                    &call_id_a,
-                                    "A",
-                                    "out",
-                                    &inbound_realm.name,
-                                    &call_id_a,
-                                    &format!("{early_code} Ringing"),
-                                    &caller,
-                                    &callee,
-                                    &leg_a_peer,
-                                    format!("SIP/2.0 {early_code} Ringing\r\n"),
                                 );
                             }
                             _ => {}
@@ -669,19 +622,6 @@ async fn run_b2bua_session(
 
         let code = u16::from(resp.status_code.clone());
         last_status = resp.status_code.clone();
-        ctx.state.traces.record_with_hep(
-            &call_id_a,
-            "B",
-            "in",
-            &outbound_realm.name,
-            &call_id_b,
-            &format!("{code} {}", resp.status_code),
-            &caller,
-            &callee,
-            &cand.target,
-            resp.to_string(),
-            hep_target.as_deref(),
-        );
 
         if code != 200 {
             outbound_realm.dialog_layer.remove_dialog(&leg_b.id());
@@ -692,18 +632,6 @@ async fn run_b2bua_session(
                 info!(%session_id, peer = %cand.peer_name, code, "upstream rejected, failing over");
                 continue;
             }
-            ctx.state.traces.record(
-                &call_id_a,
-                "A",
-                "out",
-                &inbound_realm.name,
-                &call_id_a,
-                &format!("{code} {}", resp.status_code),
-                &caller,
-                &callee,
-                &leg_a_peer,
-                format!("SIP/2.0 {code} {}\r\n", resp.status_code),
-            );
             let _ = leg_a.reject(Some(resp.status_code), None);
             return SessionOutcome {
                 outbound_realm: last_realm,
@@ -773,22 +701,6 @@ async fn run_b2bua_session(
                 hangup_cause: "leg_a_accept_failed".into(),
             };
         }
-        ctx.state.traces.record_with_hep(
-            &call_id_a,
-            "A",
-            "out",
-            &inbound_realm.name,
-            &call_id_a,
-            "200 OK",
-            &caller,
-            &callee,
-            &leg_a_peer,
-            format!(
-                "SIP/2.0 200 OK\r\nCall-ID: {call_id_a}\r\nContent-Type: application/sdp\r\n\r\n{}",
-                a_answer_sdp.as_deref().unwrap_or("")
-            ),
-            hep_target.as_deref(),
-        );
 
         let answered_at = Utc::now();
         ctx.state.mark_call_answered(
@@ -817,38 +729,6 @@ async fn run_b2bua_session(
             &hangup_token,
         )
         .await;
-
-        if cause.starts_with("leg_a") || cause == "admin_hangup" || cause == "rtp_timeout" {
-            ctx.state.traces.record(
-                &call_id_a,
-                "B",
-                "out",
-                &outbound_realm.name,
-                &call_id_b,
-                "BYE",
-                &caller,
-                &callee,
-                &cand.target,
-                format!(
-                    "BYE sip:{callee}@{} SIP/2.0\r\nCall-ID: {call_id_b}\r\nReason: {cause}\r\n",
-                    cand.target
-                ),
-            );
-        }
-        if cause.starts_with("leg_b") || cause == "admin_hangup" || cause == "rtp_timeout" {
-            ctx.state.traces.record(
-                &call_id_a,
-                "A",
-                "out",
-                &inbound_realm.name,
-                &call_id_a,
-                "BYE",
-                &caller,
-                &callee,
-                &leg_a_peer,
-                format!("BYE sip:{caller}@{leg_a_peer} SIP/2.0\r\nCall-ID: {call_id_a}\r\nReason: {cause}\r\n"),
-            );
-        }
 
         session_media.stop();
         outbound_realm.dialog_layer.remove_dialog(&leg_b.id());
@@ -959,7 +839,9 @@ async fn run_in_call_loop(
             st_a = leg_a_rx.recv() => {
                 match st_a {
                     Some(DialogState::Terminated(_, reason)) => {
-                        let _ = leg_b.bye().await;
+                        if let Err(e) = leg_b.bye().await {
+                            warn!(%session_id, error = %e, "failed to send BYE to leg B");
+                        }
                         return reason_label("leg_a", reason);
                     }
                     Some(DialogState::Updated(_, req, handle)) => {
@@ -972,7 +854,9 @@ async fn run_in_call_loop(
                         let _ = h.reply(StatusCode::OK).await;
                     }
                     None => {
-                        let _ = leg_b.bye().await;
+                        if let Err(e) = leg_b.bye().await {
+                            warn!(%session_id, error = %e, "failed to send BYE to leg B on channel close");
+                        }
                         return "leg_a_closed".to_string();
                     }
                     _ => {}
@@ -981,7 +865,9 @@ async fn run_in_call_loop(
             st_b = leg_b_rx.recv() => {
                 match st_b {
                     Some(DialogState::Terminated(_, reason)) => {
-                        let _ = leg_a.bye().await;
+                        if let Err(e) = leg_a.bye().await {
+                            warn!(%session_id, error = %e, "failed to send BYE to leg A");
+                        }
                         return reason_label("leg_b", reason);
                     }
                     Some(DialogState::Updated(_, req, handle)) => {
@@ -994,7 +880,9 @@ async fn run_in_call_loop(
                         let _ = h.reply(StatusCode::OK).await;
                     }
                     None => {
-                        let _ = leg_a.bye().await;
+                        if let Err(e) = leg_a.bye().await {
+                            warn!(%session_id, error = %e, "failed to send BYE to leg A on channel close");
+                        }
                         return "leg_b_closed".to_string();
                     }
                     _ => {}

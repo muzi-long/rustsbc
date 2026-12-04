@@ -333,14 +333,6 @@ pub async fn handle_register(
         .and_then(|h| h.uri().ok())
         .and_then(|u| u.user().map(ToString::to_string))
         .unwrap_or_default();
-    let reg_call_id = tx
-        .original
-        .call_id_header()
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-    let peer_str = src_addr
-        .map(|a| a.to_string())
-        .unwrap_or_else(|| "unknown".into());
     if aor_user.is_empty() {
         let _ = tx.reply(StatusCode::BadRequest).await;
         return;
@@ -353,42 +345,18 @@ pub async fn handle_register(
     });
 
     let Some(raw_auth) = auth_header else {
-        send_challenge(
-            &state,
-            &realm_name,
-            &reg_call_id,
-            &aor_user,
-            &peer_str,
-            &mut tx,
-        )
-        .await;
+        send_challenge(&state, &realm_name, &mut tx).await;
         return;
     };
 
     let raw_auth_val = raw_auth.value().to_string();
     let Ok(typed_auth) = rsipstack::sip::typed::Authorization::parse(&raw_auth_val) else {
-        send_challenge(
-            &state,
-            &realm_name,
-            &reg_call_id,
-            &aor_user,
-            &peer_str,
-            &mut tx,
-        )
-        .await;
+        send_challenge(&state, &realm_name, &mut tx).await;
         return;
     };
 
     if !state.locations.validate_nonce(&typed_auth.nonce) {
-        send_challenge(
-            &state,
-            &realm_name,
-            &reg_call_id,
-            &aor_user,
-            &peer_str,
-            &mut tx,
-        )
-        .await;
+        send_challenge(&state, &realm_name, &mut tx).await;
         return;
     }
 
@@ -489,18 +457,6 @@ pub async fn handle_register(
         let _ = tx
             .reply_with(StatusCode::OK, vec![Header::Expires(0.into())], None)
             .await;
-        state.traces.record(
-            &reg_call_id,
-            "REG",
-            "out",
-            &realm_name,
-            &reg_call_id,
-            "200 OK (Unregister)",
-            &canonical_user,
-            &canonical_user,
-            &peer_str,
-            "SIP/2.0 200 OK\r\nExpires: 0\r\n".into(),
-        );
         return;
     }
 
@@ -580,56 +536,25 @@ pub async fn handle_register(
         .reply_with(
             StatusCode::OK,
             vec![
-                Header::Contact(reply_contact.clone().into()),
+                Header::Contact(reply_contact.into()),
                 Header::Expires(granted.into()),
             ],
             None,
         )
         .await;
-    state.traces.record(
-        &reg_call_id,
-        "REG",
-        "out",
-        &realm_name,
-        &reg_call_id,
-        "200 OK",
-        &aor_user,
-        &aor_user,
-        &peer_str,
-        format!("SIP/2.0 200 OK\r\nContact: {reply_contact}\r\nExpires: {granted}\r\n"),
-    );
 }
 
-async fn send_challenge(
-    state: &AppState,
-    realm_name: &str,
-    call_id: &str,
-    user: &str,
-    peer: &str,
-    tx: &mut Transaction,
-) {
+async fn send_challenge(state: &AppState, realm_name: &str, tx: &mut Transaction) {
     let nonce = state.locations.issue_nonce();
     let challenge =
         format!(r#"Digest realm="{realm_name}", nonce="{nonce}", qop="auth", algorithm=MD5"#);
     let _ = tx
         .reply_with(
             StatusCode::Unauthorized,
-            vec![Header::WwwAuthenticate(challenge.clone().into())],
+            vec![Header::WwwAuthenticate(challenge.into())],
             None,
         )
         .await;
-    state.traces.record(
-        call_id,
-        "REG",
-        "out",
-        realm_name,
-        call_id,
-        "401 Unauthorized",
-        user,
-        user,
-        peer,
-        format!("SIP/2.0 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\n"),
-    );
 }
 
 fn on_auth_failed(
