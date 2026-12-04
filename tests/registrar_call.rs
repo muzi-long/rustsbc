@@ -276,6 +276,16 @@ async fn end_to_end_register_digest_auth_and_call_to_registered_user() {
     assert!(traces.iter().any(|t| t.method_or_status == "REGISTER"));
     assert!(traces.iter().any(|t| t.method_or_status == "INVITE"));
 
+    let call_sessions = state.traces.list_sessions(None, Some("call"), 10);
+    assert_eq!(call_sessions.len(), 1);
+    assert!(call_sessions[0].legs.contains(&"A".to_string()));
+    assert!(call_sessions[0].legs.contains(&"B".to_string()));
+    let detail = state
+        .traces
+        .get_session(&call_sessions[0].session_id)
+        .unwrap();
+    assert!(detail.events.len() >= 4);
+
     // 3. 注销（Expires: 0）-> 在线终端清零
     let unreg_resp = reg.register(server_uri, Some(0)).await.unwrap();
     assert_eq!(u16::from(unreg_resp.status_code), 200);

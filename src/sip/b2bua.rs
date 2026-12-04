@@ -124,6 +124,18 @@ pub async fn handle_inbound_invite(
             let bindings = ctx.state.locations.lookup(&callee);
             if bindings.is_empty() {
                 info!(%call_id_a, %caller, %callee, "callee not registered -> 404");
+                ctx.state.traces.record(
+                    &call_id_a,
+                    "A",
+                    "out",
+                    &inbound_realm.name,
+                    &call_id_a,
+                    "404 Not Found",
+                    &caller,
+                    &callee,
+                    &src_ip.map(|i| i.to_string()).unwrap_or_default(),
+                    "SIP/2.0 404 Not Found (callee not registered)\r\n".into(),
+                );
                 tokio::spawn(async move {
                     tx.reply(StatusCode::NotFound).await.ok();
                 });
@@ -187,6 +199,18 @@ pub async fn handle_inbound_invite(
                 %caller,
                 %callee,
                 "no route matched -> 404"
+            );
+            ctx.state.traces.record(
+                &call_id_a,
+                "A",
+                "out",
+                &inbound_realm.name,
+                &call_id_a,
+                "404 Not Found",
+                &caller,
+                &callee,
+                &src_ip.map(|i| i.to_string()).unwrap_or_default(),
+                "SIP/2.0 404 Not Found (no route matched)\r\n".into(),
             );
             tokio::spawn(async move {
                 tx.reply(StatusCode::NotFound).await.ok();
@@ -279,6 +303,7 @@ pub async fn handle_inbound_invite(
         let outcome = run_b2bua_session(
             ctx.clone(),
             session_id.clone(),
+            call_id_a.clone(),
             inbound_realm.clone(),
             leg_a.clone(),
             leg_a_rx,
@@ -331,6 +356,7 @@ struct SessionOutcome {
 async fn run_b2bua_session(
     ctx: Arc<B2buaContext>,
     session_id: String,
+    call_id_a: String,
     inbound_realm: Arc<RealmRuntime>,
     leg_a: InviteDialog,
     mut leg_a_rx: DialogStateReceiver,
@@ -346,6 +372,9 @@ async fn run_b2bua_session(
 ) -> SessionOutcome {
     let mut last_realm = candidates[0].outbound_realm.clone();
     let mut last_status = StatusCode::ServiceUnavailable;
+    let leg_a_peer = leg_a_src_ip
+        .map(|i| i.to_string())
+        .unwrap_or_else(|| "caller".into());
     let leg_a_adv_ip = inbound_realm.rtp_advertise_for(
         parsed_offer_a
             .as_ref()
@@ -485,6 +514,8 @@ async fn run_b2bua_session(
         };
 
         let extra_headers = build_extra_headers(&cand.header_rules);
+        let call_id_b = format!("sbc-{}", Uuid::new_v4().simple());
+        ctx.state.traces.bind_call_id(&call_id_b, &call_id_a);
 
         let invite_opt = InviteOption {
             caller: caller_uri,
@@ -494,18 +525,24 @@ async fn run_b2bua_session(
             offer: b_offer_sdp.as_ref().map(|s| s.as_bytes().to_vec()),
             headers: extra_headers,
             credential,
+            call_id: Some(call_id_b.clone()),
             ..Default::default()
         };
 
         ctx.state.traces.record_with_hep(
+            &call_id_a,
+            "B",
             "out",
             &outbound_realm.name,
-            &session_id,
+            &call_id_b,
             "INVITE",
             &caller,
             &callee,
             &cand.target,
-            b_offer_sdp.clone().unwrap_or_default(),
+            format!(
+                "INVITE {callee_uri_str} SIP/2.0\r\nCall-ID: {call_id_b}\r\nFrom: sip:{caller}@{from_host}\r\nTo: {callee_uri_str}\r\n\r\n{}",
+                b_offer_sdp.as_deref().unwrap_or("")
+            ),
             hep_target.as_deref(),
         );
 
@@ -541,11 +578,37 @@ async fn run_b2bua_session(
                             }
                             DialogState::Early(id, resp) => {
                                 leg_b_id = Some(id);
+                                let early_code = u16::from(resp.status_code.clone());
+                                ctx.state.traces.record_with_hep(
+                                    &call_id_a,
+                                    "B",
+                                    "in",
+                                    &outbound_realm.name,
+                                    &call_id_b,
+                                    &format!("{early_code} {}", resp.status_code),
+                                    &caller,
+                                    &callee,
+                                    &cand.target,
+                                    resp.to_string(),
+                                    hep_target.as_deref(),
+                                );
                                 forward_early_media(
                                     &leg_a,
                                     leg_a_adv_ip,
                                     &session_media,
                                     &resp,
+                                );
+                                ctx.state.traces.record(
+                                    &call_id_a,
+                                    "A",
+                                    "out",
+                                    &inbound_realm.name,
+                                    &call_id_a,
+                                    &format!("{early_code} Ringing"),
+                                    &caller,
+                                    &callee,
+                                    &leg_a_peer,
+                                    format!("SIP/2.0 {early_code} Ringing\r\n"),
                                 );
                             }
                             _ => {}
@@ -607,14 +670,16 @@ async fn run_b2bua_session(
         let code = u16::from(resp.status_code.clone());
         last_status = resp.status_code.clone();
         ctx.state.traces.record_with_hep(
+            &call_id_a,
+            "B",
             "in",
             &outbound_realm.name,
-            &session_id,
+            &call_id_b,
             &format!("{code} {}", resp.status_code),
             &caller,
             &callee,
             &cand.target,
-            String::from_utf8_lossy(&resp.body).into_owned(),
+            resp.to_string(),
             hep_target.as_deref(),
         );
 
@@ -627,6 +692,18 @@ async fn run_b2bua_session(
                 info!(%session_id, peer = %cand.peer_name, code, "upstream rejected, failing over");
                 continue;
             }
+            ctx.state.traces.record(
+                &call_id_a,
+                "A",
+                "out",
+                &inbound_realm.name,
+                &call_id_a,
+                &format!("{code} {}", resp.status_code),
+                &caller,
+                &callee,
+                &leg_a_peer,
+                format!("SIP/2.0 {code} {}\r\n", resp.status_code),
+            );
             let _ = leg_a.reject(Some(resp.status_code), None);
             return SessionOutcome {
                 outbound_realm: last_realm,
@@ -696,6 +773,22 @@ async fn run_b2bua_session(
                 hangup_cause: "leg_a_accept_failed".into(),
             };
         }
+        ctx.state.traces.record_with_hep(
+            &call_id_a,
+            "A",
+            "out",
+            &inbound_realm.name,
+            &call_id_a,
+            "200 OK",
+            &caller,
+            &callee,
+            &leg_a_peer,
+            format!(
+                "SIP/2.0 200 OK\r\nCall-ID: {call_id_a}\r\nContent-Type: application/sdp\r\n\r\n{}",
+                a_answer_sdp.as_deref().unwrap_or("")
+            ),
+            hep_target.as_deref(),
+        );
 
         let answered_at = Utc::now();
         ctx.state.mark_call_answered(
@@ -724,6 +817,38 @@ async fn run_b2bua_session(
             &hangup_token,
         )
         .await;
+
+        if cause.starts_with("leg_a") || cause == "admin_hangup" || cause == "rtp_timeout" {
+            ctx.state.traces.record(
+                &call_id_a,
+                "B",
+                "out",
+                &outbound_realm.name,
+                &call_id_b,
+                "BYE",
+                &caller,
+                &callee,
+                &cand.target,
+                format!(
+                    "BYE sip:{callee}@{} SIP/2.0\r\nCall-ID: {call_id_b}\r\nReason: {cause}\r\n",
+                    cand.target
+                ),
+            );
+        }
+        if cause.starts_with("leg_b") || cause == "admin_hangup" || cause == "rtp_timeout" {
+            ctx.state.traces.record(
+                &call_id_a,
+                "A",
+                "out",
+                &inbound_realm.name,
+                &call_id_a,
+                "BYE",
+                &caller,
+                &callee,
+                &leg_a_peer,
+                format!("BYE sip:{caller}@{leg_a_peer} SIP/2.0\r\nCall-ID: {call_id_a}\r\nReason: {cause}\r\n"),
+            );
+        }
 
         session_media.stop();
         outbound_realm.dialog_layer.remove_dialog(&leg_b.id());

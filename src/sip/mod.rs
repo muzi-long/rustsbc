@@ -401,7 +401,17 @@ async fn incoming_loop(
                 .and_then(|h| h.uri().ok())
                 .and_then(|u| u.user().map(ToString::to_string))
                 .unwrap_or_default();
+            let (session_id, is_leg_b) = ctx.state.traces.resolve_session(&call_id);
+            let leg = if method == Method::Register {
+                "REG"
+            } else if is_leg_b {
+                "B"
+            } else {
+                "A"
+            };
             ctx.state.traces.record_with_hep(
+                &session_id,
+                leg,
                 "in",
                 &realm.name,
                 &call_id,

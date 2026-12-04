@@ -123,7 +123,10 @@ export interface OnlineRegistration {
 export interface SipTraceEvent {
   seq: number
   timestamp: string
-  direction: string
+  timestamp_ms: number
+  session_id: string
+  leg: 'A' | 'B' | 'REG' | string
+  direction: 'in' | 'out' | string
   realm: string
   call_id: string
   method_or_status: string
@@ -131,6 +134,24 @@ export interface SipTraceEvent {
   to_user: string
   peer_addr: string
   raw_message: string
+}
+
+export interface SipTraceSessionSummary {
+  session_id: string
+  kind: 'call' | 'register' | 'other'
+  realm: string
+  from_user: string
+  to_user: string
+  started_at: string
+  last_at: string
+  status: string
+  event_count: number
+  legs: string[]
+}
+
+export interface SipTraceSessionDetail {
+  summary: SipTraceSessionSummary
+  events: SipTraceEvent[]
 }
 
 export interface PeerHealth {
@@ -241,6 +262,12 @@ export const api = {
   kickRegistration: (id: string) => request(`/registrations/${id}`, { method: 'DELETE' }),
   listTraces: (q = '') =>
     request<SipTraceEvent[]>(`/traces?limit=150${q ? `&q=${encodeURIComponent(q)}` : ''}`),
+  listTraceSessions: (q = '', kind = 'all') =>
+    request<SipTraceSessionSummary[]>(
+      `/traces/sessions?limit=100${q ? `&q=${encodeURIComponent(q)}` : ''}${kind && kind !== 'all' ? `&kind=${encodeURIComponent(kind)}` : ''}`,
+    ),
+  getTraceSession: (sessionId: string) =>
+    request<SipTraceSessionDetail>(`/traces/sessions/${encodeURIComponent(sessionId)}`),
   importToml: (toml: string, note: string) =>
     request<ConfigEnvelope>('/config/import', {
       method: 'POST',

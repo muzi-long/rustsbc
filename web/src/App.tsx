@@ -29,6 +29,8 @@ import {
   setToken,
   SipAccount,
   SipTraceEvent,
+  SipTraceSessionDetail,
+  SipTraceSessionSummary,
   SystemStatus,
   TlsCertInfo,
   TopologyMode,
@@ -53,9 +55,11 @@ export default function App() {
   const [calls, setCalls] = useState<ActiveCall[]>([])
   const [cdrs, setCdrs] = useState<CdrRecord[]>([])
   const [regs, setRegs] = useState<OnlineRegistration[]>([])
-  const [traces, setTraces] = useState<SipTraceEvent[]>([])
+  const [traceSessions, setTraceSessions] = useState<SipTraceSessionSummary[]>([])
   const [traceFilter, setTraceFilter] = useState('')
-  const [selectedTrace, setSelectedTrace] = useState<SipTraceEvent | null>(null)
+  const [traceKind, setTraceKind] = useState<'all' | 'call' | 'register'>('all')
+  const [sessionDetail, setSessionDetail] = useState<SipTraceSessionDetail | null>(null)
+  const [selectedEvent, setSelectedEvent] = useState<SipTraceEvent | null>(null)
   const [peerHealth, setPeerHealth] = useState<PeerHealth[]>([])
   const [certInfo, setCertInfo] = useState<TlsCertInfo | null>(null)
   const [certPem, setCertPem] = useState('')
@@ -99,7 +103,7 @@ export default function App() {
         api.listCalls(),
         api.listCdrs(),
         api.listRegistrations(),
-        api.listTraces(traceFilter),
+        api.listTraceSessions(traceFilter, traceKind),
         api.listPeerHealth(),
         api.getCert(),
       ])
@@ -121,7 +125,7 @@ export default function App() {
       setCalls(cls)
       setCdrs(cdrList)
       setRegs(regList)
-      setTraces(trList)
+      setTraceSessions(trList)
       setPeerHealth(phList)
       setCertInfo(cert)
     } catch (e) {
@@ -131,7 +135,17 @@ export default function App() {
         notify('err', e.message)
       }
     }
-  }, [])
+  }, [traceFilter, traceKind])
+
+  async function openTraceSession(sessionId: string) {
+    try {
+      const detail = await api.getTraceSession(sessionId)
+      setSessionDetail(detail)
+      setSelectedEvent(detail.events[0] ?? null)
+    } catch (e) {
+      notify('err', e instanceof Error ? e.message : '加载通话详情失败')
+    }
+  }
 
   useEffect(() => {
     if (!authed) return
@@ -920,87 +934,244 @@ export default function App() {
         {tab === 'traces' && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <h2 className="text-xl font-bold">内置 SIP 信令追踪（近期 500 条）</h2>
-              <div className="flex items-center gap-2">
+              <div>
+                <h2 className="text-xl font-bold">SIP 信令追踪（按通话合并）</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  点击左侧任意通话或注册记录，右侧自动渲染 A 腿 ⇄ RustSBC ⇄ B 腿 完整时序流程与每条 SIP/SDP 报文
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-xs">
+                  {(
+                    [
+                      ['all', '全部'],
+                      ['call', '仅通话'],
+                      ['register', '仅注册'],
+                    ] as const
+                  ).map(([k, label]) => (
+                    <button
+                      key={k}
+                      onClick={async () => {
+                        setTraceKind(k)
+                        const list = await api.listTraceSessions(traceFilter, k)
+                        setTraceSessions(list)
+                      }}
+                      className={`px-2.5 py-1 rounded-md cursor-pointer transition ${
+                        traceKind === k
+                          ? 'bg-emerald-500 text-slate-950 font-semibold'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
                 <input
                   value={traceFilter}
                   onChange={(e) => setTraceFilter(e.target.value)}
-                  placeholder="按 Call-ID / 号码 / 方法筛选"
-                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs w-64"
+                  placeholder="按 Call-ID / 号码 / 状态筛选"
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs w-56"
                 />
                 <button
                   onClick={async () => {
-                    const list = await api.listTraces(traceFilter)
-                    setTraces(list)
+                    const list = await api.listTraceSessions(traceFilter, traceKind)
+                    setTraceSessions(list)
+                    if (sessionDetail) {
+                      void openTraceSession(sessionDetail.summary.session_id)
+                    }
                   }}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 cursor-pointer"
                 >
-                  <RefreshCw className="w-3.5 h-3.5" /> 查询
+                  <RefreshCw className="w-3.5 h-3.5" /> 刷新
                 </button>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
-              <div className="lg:col-span-3 rounded-xl border border-slate-800 bg-slate-900/70 p-4 overflow-x-auto">
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+              {/* 左侧：按通话/注册合并的会话列表 */}
+              <div className="xl:col-span-5 rounded-xl border border-slate-800 bg-slate-900/70 p-4 overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead className="text-slate-400 border-b border-slate-800">
                     <tr>
-                      <th className="py-2 pr-2">方向</th>
-                      <th className="py-2 pr-2">方法/状态</th>
-                      <th className="py-2 pr-2">域</th>
+                      <th className="py-2 pr-2">类型</th>
                       <th className="py-2 pr-2">主叫 → 被叫</th>
-                      <th className="py-2 pr-2">对端地址</th>
+                      <th className="py-2 pr-2">状态</th>
+                      <th className="py-2 pr-2 text-right">消息</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70 font-mono">
-                    {traces.length === 0 ? (
+                    {traceSessions.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="py-8 text-center text-slate-500 font-sans">
-                          暂无信令记录
+                        <td colSpan={4} className="py-10 text-center text-slate-500 font-sans">
+                          暂无信令会话记录
                         </td>
                       </tr>
                     ) : (
-                      traces.map((t) => (
-                        <tr
-                          key={t.seq}
-                          onClick={() => setSelectedTrace(t)}
-                          className={`cursor-pointer hover:bg-slate-800/60 ${
-                            selectedTrace?.seq === t.seq ? 'bg-slate-800/80' : ''
-                          }`}
-                        >
-                          <td className="py-2 pr-2">
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[10px] uppercase ${
-                                t.direction === 'in'
-                                  ? 'bg-sky-500/20 text-sky-300'
-                                  : 'bg-emerald-500/20 text-emerald-300'
-                              }`}
-                            >
-                              {t.direction}
-                            </span>
-                          </td>
-                          <td className="py-2 pr-2 text-amber-300">{t.method_or_status}</td>
-                          <td className="py-2 pr-2">{t.realm}</td>
-                          <td className="py-2 pr-2">
-                            {t.from_user} → {t.to_user}
-                          </td>
-                          <td className="py-2 pr-2 text-slate-400">{t.peer_addr}</td>
-                        </tr>
-                      ))
+                      traceSessions.map((s) => {
+                        const active = sessionDetail?.summary.session_id === s.session_id
+                        const isErr = s.status.startsWith('4') || s.status.startsWith('5')
+                        const isOk = s.status.startsWith('2') || s.status === 'BYE'
+                        return (
+                          <tr
+                            key={s.session_id}
+                            onClick={() => void openTraceSession(s.session_id)}
+                            className={`cursor-pointer transition hover:bg-slate-800/60 ${
+                              active ? 'bg-emerald-500/10' : ''
+                            }`}
+                          >
+                            <td className="py-2.5 pr-2">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase ${
+                                  s.kind === 'call'
+                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                    : 'bg-sky-500/20 text-sky-300'
+                                }`}
+                              >
+                                {s.kind === 'call' ? 'CALL' : s.kind === 'register' ? 'REG' : 'SIP'}
+                              </span>
+                            </td>
+                            <td className="py-2.5 pr-2">
+                              <div className="text-slate-100">
+                                {s.from_user || '-'} → {s.to_user || '-'}
+                              </div>
+                              <div className="text-[10px] text-slate-500 truncate max-w-[190px]">
+                                [{s.realm}] {s.started_at.slice(11, 19)} · {s.session_id}
+                              </div>
+                            </td>
+                            <td className="py-2.5 pr-2">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] ${
+                                  isErr
+                                    ? 'bg-rose-500/20 text-rose-300'
+                                    : isOk
+                                      ? 'bg-emerald-500/20 text-emerald-300'
+                                      : 'bg-amber-500/20 text-amber-300'
+                                }`}
+                              >
+                                {s.status}
+                              </span>
+                            </td>
+                            <td className="py-2.5 pr-2 text-right text-slate-400">
+                              {s.event_count} 条
+                            </td>
+                          </tr>
+                        )
+                      })
                     )}
                   </tbody>
                 </table>
               </div>
 
-              <div className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-2">
-                <div className="text-xs font-semibold text-slate-300">
-                  报文详情 {selectedTrace ? `#${selectedTrace.seq} (${selectedTrace.call_id})` : ''}
-                </div>
-                <pre className="rounded-lg bg-slate-950 border border-slate-800 p-3 text-[11px] font-mono text-slate-300 overflow-auto max-h-[460px] whitespace-pre-wrap break-all">
-                  {selectedTrace
-                    ? `${selectedTrace.timestamp}\n${selectedTrace.direction.toUpperCase()} [${selectedTrace.realm}] ${selectedTrace.peer_addr}\n\n${selectedTrace.raw_message}`
-                    : '点击左侧任意一条 SIP 信令查看完整报文与 SDP 原文'}
-                </pre>
+              {/* 右侧：完整通话时序流程图 + 单步原始 SIP/SDP 报文 */}
+              <div className="xl:col-span-7 space-y-4">
+                {!sessionDetail ? (
+                  <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-10 text-center text-xs text-slate-500">
+                    点击左侧任意一条通话/注册记录，查看完整的 A/B 双腿信令时序流程图与报文详情
+                  </div>
+                ) : (
+                  <>
+                    <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                        <div>
+                          <div className="text-sm font-semibold text-white font-mono">
+                            {sessionDetail.summary.from_user || '-'} → {sessionDetail.summary.to_user || '-'}
+                          </div>
+                          <div className="text-[11px] text-slate-400 font-mono mt-0.5">
+                            Session: {sessionDetail.summary.session_id} · 共 {sessionDetail.events.length} 条信令 · 域 {sessionDetail.summary.realm}
+                          </div>
+                        </div>
+                        <span className="px-2.5 py-1 rounded-full text-xs font-mono bg-slate-800 text-emerald-300">
+                          {sessionDetail.summary.status}
+                        </span>
+                      </div>
+
+                      {/* 三栏可视化 SIP 流程图 */}
+                      <div className="grid grid-cols-3 text-center text-[11px] font-semibold text-slate-400 pb-1">
+                        <div>A 腿（主叫 / 终端）</div>
+                        <div className="text-emerald-400">RustSBC</div>
+                        <div>B 腿（被叫 / 上游线路）</div>
+                      </div>
+                      <div className="space-y-1.5 max-h-[290px] overflow-y-auto pr-1">
+                        {(() => {
+                          const t0 = sessionDetail.events[0]?.timestamp_ms ?? 0
+                          return sessionDetail.events.map((ev) => {
+                            const delta = Math.max(0, ev.timestamp_ms - t0)
+                            const isSelected = selectedEvent?.seq === ev.seq
+                            const isB = ev.leg === 'B'
+                            const isIn = ev.direction === 'in'
+                            const m = ev.method_or_status
+                            const badgeColor =
+                              m.startsWith('4') || m.startsWith('5')
+                                ? 'text-rose-300 border-rose-500/40 bg-rose-500/10'
+                                : m.startsWith('2')
+                                  ? 'text-emerald-300 border-emerald-500/40 bg-emerald-500/10'
+                                  : m === 'BYE' || m === 'CANCEL'
+                                    ? 'text-purple-300 border-purple-500/40 bg-purple-500/10'
+                                    : m.startsWith('18')
+                                      ? 'text-amber-300 border-amber-500/40 bg-amber-500/10'
+                                      : 'text-sky-300 border-sky-500/40 bg-sky-500/10'
+
+                            return (
+                              <button
+                                key={ev.seq}
+                                type="button"
+                                onClick={() => setSelectedEvent(ev)}
+                                className={`w-full grid grid-cols-12 items-center gap-2 rounded-lg px-2.5 py-1.5 text-[11px] font-mono border transition cursor-pointer ${
+                                  isSelected
+                                    ? 'border-emerald-500 bg-slate-800/90'
+                                    : 'border-slate-800/70 bg-slate-950/60 hover:bg-slate-800/50'
+                                }`}
+                              >
+                                <span className="col-span-2 text-left text-[10px] text-slate-500">
+                                  +{delta}ms
+                                </span>
+                                {/* A <-> SBC 列 */}
+                                <div className="col-span-5 flex items-center justify-center">
+                                  {!isB ? (
+                                    <span className={`px-2 py-0.5 rounded border text-[10px] ${badgeColor}`}>
+                                      {isIn ? `${m} ──▶` : `◀── ${m}`}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-700">│</span>
+                                  )}
+                                </div>
+                                {/* SBC <-> B 列 */}
+                                <div className="col-span-5 flex items-center justify-center">
+                                  {isB ? (
+                                    <span className={`px-2 py-0.5 rounded border text-[10px] ${badgeColor}`}>
+                                      {isIn ? `◀── ${m}` : `${m} ──▶`}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-700">│</span>
+                                  )}
+                                </div>
+                              </button>
+                            )
+                          })
+                        })()}
+                      </div>
+                    </div>
+
+                    {/* 选中单步的完整 SIP / SDP 原文 */}
+                    <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-slate-200">
+                          报文原文 {selectedEvent ? `[${selectedEvent.leg} 腿 · ${selectedEvent.direction.toUpperCase()} · ${selectedEvent.method_or_status}]` : ''}
+                        </span>
+                        {selectedEvent && (
+                          <span className="font-mono text-[11px] text-slate-400">
+                            Call-ID: {selectedEvent.call_id} · 对端: {selectedEvent.peer_addr}
+                          </span>
+                        )}
+                      </div>
+                      <pre className="rounded-lg bg-slate-950 border border-slate-800 p-3 text-[11px] font-mono text-slate-300 overflow-auto max-h-[320px] whitespace-pre-wrap break-all">
+                        {selectedEvent
+                          ? `${selectedEvent.timestamp}\n${selectedEvent.raw_message}`
+                          : '点击上方时序图中的任意一步查看完整 SIP/SDP 原文'}
+                      </pre>
+                    </div>
+                  </>
+                )}
               </div>
             </div>
           </div>

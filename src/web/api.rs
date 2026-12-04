@@ -43,6 +43,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/registrations", get(list_registrations))
         .route("/registrations/{id}", delete(kick_registration))
         .route("/traces", get(list_traces))
+        .route("/traces/sessions", get(list_trace_sessions))
+        .route("/traces/sessions/{session_id}", get(get_trace_session))
 }
 
 #[derive(Serialize)]
@@ -531,6 +533,8 @@ async fn kick_registration(
 struct TraceQuery {
     #[serde(default)]
     q: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
     #[serde(default = "default_trace_limit")]
     limit: usize,
 }
@@ -546,4 +550,29 @@ async fn list_traces(
 ) -> impl IntoResponse {
     let limit = query.limit.clamp(1, 500);
     Json(state.traces.query(query.q.as_deref(), limit))
+}
+
+async fn list_trace_sessions(
+    _claims: Claims,
+    Query(query): Query<TraceQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let limit = query.limit.clamp(1, 200);
+    Json(
+        state
+            .traces
+            .list_sessions(query.q.as_deref(), query.kind.as_deref(), limit),
+    )
+}
+
+async fn get_trace_session(
+    _claims: Claims,
+    Path(session_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    state
+        .traces
+        .get_session(&session_id)
+        .map(Json)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "未找到该通话追踪记录"))
 }
