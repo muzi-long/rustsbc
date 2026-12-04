@@ -3,12 +3,13 @@ pub mod health;
 pub mod registrar;
 pub mod router;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
 use rsipstack::EndpointBuilder;
 use rsipstack::dialog::dialog::Dialog;
 use rsipstack::dialog::dialog_layer::DialogLayer;
@@ -36,8 +37,9 @@ const DRAIN_RETRY_AFTER_SECS: u32 = 30;
 pub struct RealmRuntime {
     pub name: String,
     pub local_addr: SocketAddr,
-    pub sip_advertise: SocketAddr,
-    pub rtp_advertise_ip: IpAddr,
+    pub explicit_sip_advertise: Option<SocketAddr>,
+    pub explicit_rtp_advertise_ip: Option<IpAddr>,
+    pub rtp_bind_ip: IpAddr,
     pub endpoint: Endpoint,
     pub dialog_layer: Arc<DialogLayer>,
     pub ports: Arc<PortAllocator>,
@@ -45,6 +47,38 @@ pub struct RealmRuntime {
 }
 
 impl RealmRuntime {
+    /// 根据对端 IP 计算本 Realm 应该宣告的 RTP IP（显式配置 > 绑定单播 IP > 按路由探测本机出向 IP > 127.0.0.1）。
+    pub fn rtp_advertise_for(&self, peer_ip: Option<IpAddr>) -> IpAddr {
+        if let Some(ip) = self.explicit_rtp_advertise_ip {
+            return ip;
+        }
+        if !self.rtp_bind_ip.is_unspecified() {
+            return self.rtp_bind_ip;
+        }
+        if let Some(sip_adv) = self.explicit_sip_advertise {
+            return sip_adv.ip();
+        }
+        if let Some(local) = probe_local_ip_for(peer_ip) {
+            return local;
+        }
+        if !self.local_addr.ip().is_unspecified() {
+            return self.local_addr.ip();
+        }
+        IpAddr::from([127, 0, 0, 1])
+    }
+
+    /// 根据对端 IP 计算本 Realm 应该写入 From/Contact 的 SIP 地址。
+    pub fn sip_advertise_for(&self, peer_ip: Option<IpAddr>) -> SocketAddr {
+        if let Some(adv) = self.explicit_sip_advertise {
+            return adv;
+        }
+        if !self.local_addr.ip().is_unspecified() {
+            return self.local_addr;
+        }
+        let ip = probe_local_ip_for(peer_ip).unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]));
+        SocketAddr::new(ip, self.local_addr.port())
+    }
+
     async fn bind(cfg: &RealmConfig, state: &AppState) -> Result<Self> {
         let cancel = CancellationToken::new();
         let transport_layer = TransportLayer::new(cancel.clone());
@@ -128,29 +162,16 @@ impl RealmRuntime {
         }
 
         let local_addr = SocketAddr::new(sip_bind.ip(), bound_port);
-        let sip_advertise = external.unwrap_or_else(|| {
-            if local_addr.ip().is_unspecified() {
-                SocketAddr::new(IpAddr::from([127, 0, 0, 1]), bound_port)
-            } else {
-                local_addr
-            }
-        });
-
         let rtp_bind_ip: IpAddr = cfg
             .rtp_bind_ip
             .parse()
             .with_context(|| format!("Realm {} rtp_bind_ip 解析失败", cfg.name))?;
-        let rtp_advertise_ip = match &cfg.rtp_advertise_ip {
-            Some(s) => s
-                .parse()
-                .with_context(|| format!("Realm {} rtp_advertise_ip 解析失败", cfg.name))?,
-            None => {
-                if !rtp_bind_ip.is_unspecified() {
-                    rtp_bind_ip
-                } else {
-                    sip_advertise.ip()
-                }
-            }
+        let explicit_rtp_advertise_ip = match &cfg.rtp_advertise_ip {
+            Some(s) => Some(
+                s.parse()
+                    .with_context(|| format!("Realm {} rtp_advertise_ip 解析失败", cfg.name))?,
+            ),
+            None => None,
         };
 
         let endpoint = EndpointBuilder::new()
@@ -168,8 +189,8 @@ impl RealmRuntime {
         info!(
             realm = %cfg.name,
             %local_addr,
-            %sip_advertise,
-            %rtp_advertise_ip,
+            sip_advertise = ?external,
+            rtp_advertise_ip = ?explicit_rtp_advertise_ip,
             rtp_range = %format!("{}..={}", cfg.rtp_port_min, cfg.rtp_port_max),
             "SIP realm bound"
         );
@@ -177,8 +198,9 @@ impl RealmRuntime {
         Ok(Self {
             name: cfg.name.clone(),
             local_addr,
-            sip_advertise,
-            rtp_advertise_ip,
+            explicit_sip_advertise: external,
+            explicit_rtp_advertise_ip,
+            rtp_bind_ip,
             endpoint,
             dialog_layer,
             ports,
@@ -192,21 +214,27 @@ impl RealmRuntime {
     }
 }
 
-/// 多 Realm SIP/B2BUA/Registrar 运行引擎。
+fn probe_local_ip_for(peer_ip: Option<IpAddr>) -> Option<IpAddr> {
+    let target_ip = peer_ip?;
+    let bind_addr = if target_ip.is_ipv6() {
+        SocketAddr::new(IpAddr::from([0u16; 8]), 0)
+    } else {
+        SocketAddr::new(IpAddr::from([0u8; 4]), 0)
+    };
+    let sock = std::net::UdpSocket::bind(bind_addr).ok()?;
+    sock.connect(SocketAddr::new(target_ip, 5060)).ok()?;
+    Some(sock.local_addr().ok()?.ip())
+}
+
+/// 多 Realm SIP/B2BUA/Registrar 运行引擎（支持配置变更时自动热重建 Realm 监听器）。
 pub struct SbcEngine {
-    realms: Arc<HashMap<String, Arc<RealmRuntime>>>,
+    realms: Arc<ArcSwap<HashMap<String, Arc<RealmRuntime>>>>,
     shutdown: CancellationToken,
 }
 
 impl SbcEngine {
     pub async fn start(state: Arc<AppState>, shutdown: CancellationToken) -> Result<Self> {
-        let cfg = state.config.load();
-        let mut realms_map = HashMap::new();
-        for rc in cfg.realms.iter().filter(|r| r.enabled) {
-            let rt = Arc::new(RealmRuntime::bind(rc, &state).await?);
-            realms_map.insert(rc.name.clone(), rt);
-        }
-        let realms = Arc::new(realms_map);
+        let realms = Arc::new(ArcSwap::from_pointee(HashMap::new()));
         let router = Arc::new(RoutingEngine::new());
         let ctx = Arc::new(B2buaContext {
             state: state.clone(),
@@ -214,26 +242,20 @@ impl SbcEngine {
             realms: realms.clone(),
         });
 
-        for realm in realms.values() {
-            let incoming = realm.endpoint.incoming_transactions()?;
-            let ep = realm.endpoint.inner.clone();
-            let r_name = realm.name.clone();
-            tokio::spawn(async move {
-                if let Err(e) = ep.serve().await {
-                    error!(realm = %r_name, error = %e, "SIP endpoint stopped");
-                }
-            });
-            tokio::spawn(incoming_loop(incoming, realm.clone(), ctx.clone()));
-        }
+        let initial_cfg = state.config.load();
+        let initial_realms_cfg = initial_cfg.realms.clone();
+        bind_and_spawn_realms(&initial_realms_cfg, &state, &realms, &ctx).await?;
 
         // 启动上游 Peer OPTIONS 健康探活
         health::spawn_health_prober(state.clone(), shutdown.clone());
 
-        // 后台：Location 过期清理 + UDP NAT 保活 + 优雅停机
-        let shutdown_realms = realms.clone();
-        let shutdown_state = state.clone();
+        // 后台：Realm 热重建监听 + Location 过期清理 + UDP NAT 保活 + 优雅停机
+        let realms_bg = realms.clone();
+        let state_bg = state.clone();
+        let ctx_bg = ctx.clone();
         let token = shutdown.clone();
         tokio::spawn(async move {
+            let mut active_realms_cfg = initial_realms_cfg;
             let mut prune_tick = tokio::time::interval(std::time::Duration::from_secs(10));
             let mut keepalive_tick = tokio::time::interval(std::time::Duration::from_secs(25));
             let ka_sock = UdpSocket::bind("0.0.0.0:0").await.ok();
@@ -242,17 +264,51 @@ impl SbcEngine {
             loop {
                 tokio::select! {
                     _ = token.cancelled() => break,
+                    _ = state_bg.realm_reload.notified() => {
+                        let new_cfg = state_bg.config.load();
+                        if new_cfg.realms != active_realms_cfg {
+                            info!("detected realms configuration change, hot-rebinding SIP listeners");
+                            // 先停掉旧监听器以释放端口
+                            let old_map = realms_bg.load_full();
+                            for r in old_map.values() {
+                                r.shutdown();
+                            }
+                            state_bg.clear_tls_listeners();
+                            realms_bg.store(Arc::new(HashMap::new()));
+                            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+                            match bind_and_spawn_realms(&new_cfg.realms, &state_bg, &realms_bg, &ctx_bg).await {
+                                Ok(()) => {
+                                    active_realms_cfg = new_cfg.realms.clone();
+                                    let active_names: HashSet<String> = new_cfg
+                                        .realms
+                                        .iter()
+                                        .filter(|r| r.enabled)
+                                        .map(|r| r.name.clone())
+                                        .collect();
+                                    let rem = state_bg.locations.prune_missing_realms(&active_names);
+                                    state_bg.active_registrations.store(rem as u64, Ordering::Relaxed);
+                                    info!(realms = ?active_names, "SIP realms hot-rebound successfully");
+                                }
+                                Err(e) => {
+                                    error!(error = %e, "failed to hot-rebind SIP realms");
+                                }
+                            }
+                        }
+                    }
                     _ = prune_tick.tick() => {
-                        let remaining = shutdown_state.locations.prune_expired();
-                        shutdown_state.active_registrations.store(remaining as u64, Ordering::Relaxed);
+                        let remaining = state_bg.locations.prune_expired();
+                        state_bg.active_registrations.store(remaining as u64, Ordering::Relaxed);
                     }
                     _ = keepalive_tick.tick() => {
-                        let live_cfg = shutdown_state.config.load();
+                        let live_cfg = state_bg.config.load();
                         if live_cfg.registrar.nat_keepalive_secs > 0
                             && let Some(ref sock) = ka_sock
                         {
-                            for reg in shutdown_state.locations.list_all() {
-                                if let Ok(addr) = reg.target_addr.parse::<SocketAddr>() {
+                            for reg in state_bg.locations.list_all() {
+                                if reg.transport == "udp"
+                                    && let Ok(addr) = reg.target_addr.parse::<SocketAddr>()
+                                {
                                     let _ = sock.send_to(b"\r\n\r\n", addr).await;
                                 }
                             }
@@ -261,9 +317,10 @@ impl SbcEngine {
                 }
             }
             info!("shutting down SIP realms and active calls");
-            shutdown_state.hangup_all_calls();
+            state_bg.hangup_all_calls();
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            for r in shutdown_realms.values() {
+            let current = realms_bg.load();
+            for r in current.values() {
                 r.shutdown();
             }
         });
@@ -272,12 +329,38 @@ impl SbcEngine {
     }
 
     pub fn realm_local_addr(&self, name: &str) -> Option<SocketAddr> {
-        self.realms.get(name).map(|r| r.local_addr)
+        self.realms.load().get(name).map(|r| r.local_addr)
     }
 
     pub fn stop(&self) {
         self.shutdown.cancel();
     }
+}
+
+async fn bind_and_spawn_realms(
+    realm_cfgs: &[RealmConfig],
+    state: &Arc<AppState>,
+    realms_slot: &Arc<ArcSwap<HashMap<String, Arc<RealmRuntime>>>>,
+    ctx: &Arc<B2buaContext>,
+) -> Result<()> {
+    let mut realms_map = HashMap::new();
+    for rc in realm_cfgs.iter().filter(|r| r.enabled) {
+        let rt = Arc::new(RealmRuntime::bind(rc, state).await?);
+        realms_map.insert(rc.name.clone(), rt);
+    }
+    for realm in realms_map.values() {
+        let incoming = realm.endpoint.incoming_transactions()?;
+        let ep = realm.endpoint.inner.clone();
+        let r_name = realm.name.clone();
+        tokio::spawn(async move {
+            if let Err(e) = ep.serve().await {
+                error!(realm = %r_name, error = %e, "SIP endpoint stopped");
+            }
+        });
+        tokio::spawn(incoming_loop(incoming, realm.clone(), ctx.clone()));
+    }
+    realms_slot.store(Arc::new(realms_map));
+    Ok(())
 }
 
 async fn incoming_loop(

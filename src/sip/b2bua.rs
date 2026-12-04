@@ -1,7 +1,8 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use chrono::Utc;
 use rsipstack::dialog::DialogId;
 use rsipstack::dialog::authenticate::Credential;
@@ -30,7 +31,7 @@ const RTP_WATCHDOG_SECS: u64 = 120;
 pub struct B2buaContext {
     pub state: Arc<AppState>,
     pub router: Arc<RoutingEngine>,
-    pub realms: Arc<std::collections::HashMap<String, Arc<RealmRuntime>>>,
+    pub realms: Arc<ArcSwap<std::collections::HashMap<String, Arc<RealmRuntime>>>>,
 }
 
 enum SessionMedia {
@@ -135,6 +136,7 @@ pub async fn handle_inbound_invite(
                     peer_name: format!("reg:{}", b.username),
                     outbound_realm: b.realm,
                     target: b.target_addr.to_string(),
+                    transport: b.transport,
                     media_profile: MediaProfile::Rtp,
                     media_mode,
                     failover_on_5xx: true,
@@ -169,6 +171,7 @@ pub async fn handle_inbound_invite(
                 peer_name: format!("webhook:{}", dyn_route.target),
                 outbound_realm: dyn_route.outbound_realm,
                 target: dyn_route.target,
+                transport: None,
                 media_profile: MediaProfile::Rtp,
                 media_mode: dyn_route.media_mode,
                 failover_on_5xx: false,
@@ -279,6 +282,7 @@ pub async fn handle_inbound_invite(
             inbound_realm.clone(),
             leg_a.clone(),
             leg_a_rx,
+            src_ip,
             caller.clone(),
             callee.clone(),
             raw_offer_a,
@@ -330,6 +334,7 @@ async fn run_b2bua_session(
     inbound_realm: Arc<RealmRuntime>,
     leg_a: InviteDialog,
     mut leg_a_rx: DialogStateReceiver,
+    leg_a_src_ip: Option<IpAddr>,
     caller: String,
     callee: String,
     raw_offer_a: String,
@@ -341,21 +346,30 @@ async fn run_b2bua_session(
 ) -> SessionOutcome {
     let mut last_realm = candidates[0].outbound_realm.clone();
     let mut last_status = StatusCode::ServiceUnavailable;
+    let leg_a_adv_ip = inbound_realm.rtp_advertise_for(
+        parsed_offer_a
+            .as_ref()
+            .and_then(|p| p.remote_rtp.map(|a| a.ip()))
+            .or(leg_a_src_ip),
+    );
 
     for (idx, cand) in candidates.iter().enumerate() {
         last_realm = cand.outbound_realm.clone();
-        let Some(outbound_realm) = ctx.realms.get(&cand.outbound_realm).cloned() else {
+        let realms_snap = ctx.realms.load();
+        let Some(outbound_realm) = realms_snap.get(&cand.outbound_realm).cloned() else {
             warn!(%session_id, realm = %cand.outbound_realm, "outbound realm not running");
             continue;
         };
+        let target_ip = cand.target.parse::<SocketAddr>().ok().map(|a| a.ip());
+        let leg_b_adv_ip = outbound_realm.rtp_advertise_for(target_ip);
 
         // 1. 按媒体形态自动构建 Plain RTP 或 WebRTC <-> Plain RTP 媒体桥
         let (session_media, b_offer_sdp) = if inbound_is_webrtc {
             match WebRtcBridge::start_from_webrtc_offer(
                 &inbound_realm.ports,
                 &outbound_realm.ports,
-                inbound_realm.rtp_advertise_ip,
-                outbound_realm.rtp_advertise_ip,
+                leg_a_adv_ip,
+                leg_b_adv_ip,
                 &raw_offer_a,
             )
             .await
@@ -377,8 +391,8 @@ async fn run_b2bua_session(
             match WebRtcBridge::start_to_webrtc_offer(
                 &outbound_realm.ports,
                 &inbound_realm.ports,
-                outbound_realm.rtp_advertise_ip,
-                inbound_realm.rtp_advertise_ip,
+                leg_b_adv_ip,
+                leg_a_adv_ip,
                 initial_a,
             )
             .await
@@ -408,12 +422,8 @@ async fn run_b2bua_session(
                     {
                         Ok(br) => {
                             let (b_rtp, b_rtcp) = br.leg_b_ports();
-                            match sdp::rewrite_sdp(
-                                &raw_offer_a,
-                                outbound_realm.rtp_advertise_ip,
-                                b_rtp,
-                                Some(b_rtcp),
-                            ) {
+                            match sdp::rewrite_sdp(&raw_offer_a, leg_b_adv_ip, b_rtp, Some(b_rtcp))
+                            {
                                 Ok(rewritten) => {
                                     (SessionMedia::Plain(Arc::new(br)), Some(rewritten))
                                 }
@@ -436,7 +446,7 @@ async fn run_b2bua_session(
         };
 
         // 2. 构造 B 腿 INVITE（独立 Call-ID/Tag/Contact + 可选 401/407 凭据 + Header 改写规则）
-        let from_host = outbound_realm.sip_advertise.to_string();
+        let from_host = outbound_realm.sip_advertise_for(target_ip).to_string();
         let caller_uri = match Uri::try_from(format!("sip:{caller}@{from_host}").as_str()) {
             Ok(u) => u,
             Err(e) => {
@@ -445,7 +455,13 @@ async fn run_b2bua_session(
                 continue;
             }
         };
-        let callee_uri = match Uri::try_from(format!("sip:{callee}@{}", cand.target).as_str()) {
+        let callee_uri_str = match cand.transport.as_deref() {
+            Some(tr) if !tr.is_empty() && !tr.eq_ignore_ascii_case("udp") => {
+                format!("sip:{callee}@{};transport={tr}", cand.target)
+            }
+            _ => format!("sip:{callee}@{}", cand.target),
+        };
+        let callee_uri = match Uri::try_from(callee_uri_str.as_str()) {
             Ok(u) => u,
             Err(e) => {
                 warn!(%session_id, error = %e, target = %cand.target, "invalid callee URI");
@@ -527,7 +543,7 @@ async fn run_b2bua_session(
                                 leg_b_id = Some(id);
                                 forward_early_media(
                                     &leg_a,
-                                    &inbound_realm,
+                                    leg_a_adv_ip,
                                     &session_media,
                                     &resp,
                                 );
@@ -627,12 +643,7 @@ async fn run_b2bua_session(
                     br.update_leg_b_remote(parsed_b.remote_rtp, parsed_b.remote_rtcp);
                 }
                 let (a_rtp, a_rtcp) = br.leg_a_ports();
-                match sdp::rewrite_sdp(
-                    &raw_answer_b,
-                    inbound_realm.rtp_advertise_ip,
-                    a_rtp,
-                    Some(a_rtcp),
-                ) {
+                match sdp::rewrite_sdp(&raw_answer_b, leg_a_adv_ip, a_rtp, Some(a_rtcp)) {
                     Ok(rewritten) => Some(rewritten),
                     Err(e) => {
                         warn!(%session_id, error = %e, "rewrite A-leg answer SDP failed");
@@ -750,7 +761,7 @@ fn build_extra_headers(rules: &[HeaderRule]) -> Option<Vec<Header>> {
 
 fn forward_early_media(
     leg_a: &InviteDialog,
-    inbound_realm: &RealmRuntime,
+    leg_a_adv_ip: IpAddr,
     media: &SessionMedia,
     resp: &rsipstack::sip::Response,
 ) {
@@ -762,7 +773,7 @@ fn forward_early_media(
                     br.update_leg_b_remote(parsed_b.remote_rtp, parsed_b.remote_rtcp);
                 }
                 let (a_rtp, a_rtcp) = br.leg_a_ports();
-                sdp::rewrite_sdp(&raw, inbound_realm.rtp_advertise_ip, a_rtp, Some(a_rtcp)).ok()
+                sdp::rewrite_sdp(&raw, leg_a_adv_ip, a_rtp, Some(a_rtcp)).ok()
             }
             SessionMedia::InboundWebRtc {
                 bridge,

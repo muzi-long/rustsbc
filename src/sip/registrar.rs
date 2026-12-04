@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,8 @@ pub struct LocationBinding {
     pub contact_uri: String,
     /// NAT 感知的真实可达地址（优先使用传输层源 SocketAddr）
     pub target_addr: SocketAddr,
+    /// 注册时使用的传输协议（udp / tcp / tls / ws / wss）
+    pub transport: Option<String>,
     pub user_agent: String,
     pub registered_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -40,6 +42,7 @@ pub struct RegistrationSnapshot {
     pub realm: String,
     pub contact_uri: String,
     pub target_addr: String,
+    pub transport: String,
     pub user_agent: String,
     pub registered_at: String,
     pub expires_at: String,
@@ -176,6 +179,15 @@ impl LocationStore {
         map.values().map(Vec::len).sum()
     }
 
+    pub fn prune_missing_realms(&self, active_realms: &HashSet<String>) -> usize {
+        let mut map = self.bindings.lock().expect("location lock");
+        map.retain(|_, list| {
+            list.retain(|b| active_realms.contains(&b.realm));
+            !list.is_empty()
+        });
+        map.values().map(Vec::len).sum()
+    }
+
     pub fn list_all(&self) -> Vec<RegistrationSnapshot> {
         let now = Utc::now();
         let mut map = self.bindings.lock().expect("location lock");
@@ -189,6 +201,7 @@ impl LocationStore {
                     realm: b.realm.clone(),
                     contact_uri: b.contact_uri.clone(),
                     target_addr: b.target_addr.to_string(),
+                    transport: b.transport.clone().unwrap_or_else(|| "udp".into()),
                     user_agent: b.user_agent.clone(),
                     registered_at: b.registered_at.to_rfc3339(),
                     expires_at: b.expires_at.to_rfc3339(),
@@ -371,6 +384,13 @@ pub async fn handle_register(
         })
         .unwrap_or_default();
 
+    let transport = tx
+        .original
+        .via_header()
+        .ok()
+        .and_then(|v| rsipstack::transport::SipConnection::parse_target_from_via(v).ok())
+        .map(|(t, _)| t.to_string().to_ascii_lowercase());
+
     let now = Utc::now();
     let binding = LocationBinding {
         id: Uuid::new_v4().to_string(),
@@ -378,6 +398,7 @@ pub async fn handle_register(
         realm: realm_name.clone(),
         contact_uri: contact_uri.clone(),
         target_addr,
+        transport,
         user_agent: user_agent.clone(),
         registered_at: now,
         expires_at: now + chrono::Duration::seconds(granted as i64),
@@ -516,6 +537,7 @@ mod tests {
             realm: "public".into(),
             contact_uri: "sip:1001@1.1.1.1:5060".into(),
             target_addr: "1.1.1.1:5060".parse().unwrap(),
+            transport: Some("udp".into()),
             user_agent: "MicroSIP".into(),
             registered_at: now,
             expires_at: now + chrono::Duration::seconds(120),
@@ -526,6 +548,7 @@ mod tests {
             realm: "public".into(),
             contact_uri: "sip:1001@2.2.2.2:5060".into(),
             target_addr: "2.2.2.2:5060".parse().unwrap(),
+            transport: Some("tcp".into()),
             user_agent: "Linphone".into(),
             registered_at: now,
             expires_at: now + chrono::Duration::seconds(120),

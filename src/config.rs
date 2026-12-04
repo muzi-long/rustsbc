@@ -135,7 +135,7 @@ pub struct RuntimeConfig {
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
-        Self::preset(TopologyMode::ExtToInt, "127.0.0.1", None)
+        Self::preset(TopologyMode::LanOnly, "0.0.0.0", None)
     }
 }
 
@@ -455,7 +455,7 @@ impl RuntimeConfig {
                             name: "pbx-to-registered-users".into(),
                             priority: 20,
                             inbound_realm: "private".into(),
-                            source_peer: Some("pbx-primary".into()),
+                            source_peer: None,
                             caller_pattern: None,
                             callee_pattern: Some(".*".into()),
                             target: RouteTarget::Registrar,

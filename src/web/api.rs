@@ -123,6 +123,7 @@ async fn reload(
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     state.config.swap(cfg);
     state.active_revision.store(rev, Ordering::Relaxed);
+    state.notify_config_changed();
     Ok(Json(
         serde_json::json!({ "reloaded": true, "revision": rev }),
     ))
@@ -177,6 +178,7 @@ async fn put_config(
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     state.config.swap(req.config.clone());
     state.active_revision.store(rev, Ordering::Relaxed);
+    state.notify_config_changed();
     Ok(Json(ConfigEnvelope {
         revision: rev,
         config: req.config,
@@ -211,6 +213,7 @@ async fn rollback_config(
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     state.config.swap(target.clone());
     state.active_revision.store(new_rev, Ordering::Relaxed);
+    state.notify_config_changed();
     Ok(Json(ConfigEnvelope {
         revision: new_rev,
         config: target,
@@ -240,6 +243,7 @@ async fn apply_preset(
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     state.config.swap(cfg.clone());
     state.active_revision.store(rev, Ordering::Relaxed);
+    state.notify_config_changed();
     Ok(Json(ConfigEnvelope {
         revision: rev,
         config: cfg,
@@ -287,6 +291,7 @@ async fn import_config_toml(
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     state.config.swap(cfg.clone());
     state.active_revision.store(rev, Ordering::Relaxed);
+    state.notify_config_changed();
     Ok(Json(ConfigEnvelope {
         revision: rev,
         config: cfg,

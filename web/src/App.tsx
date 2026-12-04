@@ -61,21 +61,21 @@ export default function App() {
   const [certPem, setCertPem] = useState('')
   const [keyPem, setKeyPem] = useState('')
   const [certSans, setCertSans] = useState('')
-  const [simRealm, setSimRealm] = useState('public')
+  const [simRealm, setSimRealm] = useState('lan')
   const [simCaller, setSimCaller] = useState('1001')
-  const [simCallee, setSimCallee] = useState('9000')
+  const [simCallee, setSimCallee] = useState('1002')
   const [simSourceIp, setSimSourceIp] = useState('')
   const [simResult, setSimResult] = useState<string>('')
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
 
   // Topology preset form
-  const [presetMode, setPresetMode] = useState<TopologyMode>('ext_to_int')
-  const [privIp, setPrivIp] = useState('172.16.0.10')
+  const [presetMode, setPresetMode] = useState<TopologyMode>('lan_only')
+  const [privIp, setPrivIp] = useState('0.0.0.0')
   const [pubIp, setPubIp] = useState('')
 
   // Account form
   const [accUser, setAccUser] = useState('')
-  const [accRealm, setAccRealm] = useState('public')
+  const [accRealm, setAccRealm] = useState('lan')
   const [accPass, setAccPass] = useState('')
   const [accDisplay, setAccDisplay] = useState('')
 
@@ -106,6 +106,15 @@ export default function App() {
       setStatus(st)
       setCfgEnv(cfg)
       setCfgEditor(JSON.stringify(cfg.config, null, 2))
+      if (cfg.config.realms.length > 0) {
+        const firstRealm = cfg.config.realms[0].name
+        setAccRealm((prev) =>
+          cfg.config.realms.some((r) => r.name === prev) ? prev : firstRealm,
+        )
+        setSimRealm((prev) =>
+          cfg.config.realms.some((r) => r.name === prev) ? prev : firstRealm,
+        )
+      }
       setRevisions(revs)
       setAccounts(accs)
       setBans(bn)

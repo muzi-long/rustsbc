@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use rsipstack::transport::TlsListenerConnection;
 use serde::Serialize;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{RuntimeConfig, SharedConfig};
@@ -102,6 +103,7 @@ pub struct AppState {
     pub blocked_packets: AtomicU64,
     calls: Mutex<HashMap<String, ActiveCallRecord>>,
     tls_listeners: Mutex<Vec<TlsListenerConnection>>,
+    pub realm_reload: Arc<Notify>,
 }
 
 impl AppState {
@@ -132,7 +134,20 @@ impl AppState {
             blocked_packets: AtomicU64::new(0),
             calls: Mutex::new(HashMap::new()),
             tls_listeners: Mutex::new(Vec::new()),
+            realm_reload: Arc::new(Notify::new()),
         }
+    }
+
+    /// 通知 SbcEngine 检查网络域配置变化并自动热重建 Realm 监听器。
+    pub fn notify_config_changed(&self) {
+        self.realm_reload.notify_one();
+    }
+
+    pub fn clear_tls_listeners(&self) {
+        self.tls_listeners
+            .lock()
+            .expect("tls listeners lock")
+            .clear();
     }
 
     pub fn register_tls_listener(&self, listener: TlsListenerConnection) {

@@ -127,7 +127,7 @@ async fn health_login_preset_and_accounts_flow() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let rb_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(rb_json["revision"], 3);
-    assert_eq!(rb_json["config"]["topology"], "ext_to_int");
+    assert_eq!(rb_json["config"]["topology"], "lan_only");
 
     // 6. Route simulator
     let resp = app
@@ -140,9 +140,9 @@ async fn health_login_preset_and_accounts_flow() {
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::json!({
-                        "inbound_realm": "public",
+                        "inbound_realm": "lan",
                         "caller": "1001",
-                        "callee": "9000"
+                        "callee": "1002"
                     })
                     .to_string(),
                 ))
@@ -153,7 +153,7 @@ async fn health_login_preset_and_accounts_flow() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let sim_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(sim_json["kind"], "candidates");
+    assert_eq!(sim_json["kind"], "registrar");
 
     // 7. Export TOML -> Import TOML roundtrip
     let resp = app

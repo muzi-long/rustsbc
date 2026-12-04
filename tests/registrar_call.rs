@@ -283,3 +283,202 @@ async fn end_to_end_register_digest_auth_and_call_to_registered_user() {
 
     sbc.stop();
 }
+
+#[tokio::test]
+async fn hot_rebind_preset_to_lan_only_and_1001_calls_1002() {
+    let cancel = CancellationToken::new();
+    let _guard = cancel.clone().drop_guard();
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(Storage::open(&dir.path().join("rebind.db")).unwrap());
+    let init = storage.bootstrap(&AuthBootstrap::default()).unwrap();
+    for user in ["1001", "1002"] {
+        storage
+            .create_account(&NewSipAccount {
+                username: user.into(),
+                realm: "lan".into(),
+                password: "pass".into(),
+                display_name: user.into(),
+                max_contacts: 2,
+                enabled: true,
+            })
+            .unwrap();
+    }
+
+    // 先以 ExtToInt 风格旧域（public）启动
+    let initial_cfg = RuntimeConfig {
+        topology: TopologyMode::ExtToExt,
+        realms: vec![RealmConfig {
+            name: "public".into(),
+            description: "initial public".into(),
+            sip_bind: "127.0.0.1:0".into(),
+            sip_advertise: None,
+            transports: vec![SipTransport::Udp],
+            tls_bind: None,
+            wss_bind: None,
+            rtp_bind_ip: "127.0.0.1".into(),
+            rtp_advertise_ip: None,
+            rtp_port_min: 37000,
+            rtp_port_max: 37100,
+            enabled: true,
+        }],
+        peers: Vec::new(),
+        peer_groups: Vec::new(),
+        routes: vec![],
+        registrar: RegistrarConfig::default(),
+        security: SecurityConfig::default(),
+        hep_target: None,
+    };
+
+    let state = Arc::new(AppState::new(
+        initial_cfg,
+        init.active_revision,
+        storage,
+        init.jwt_secret,
+    ));
+    let sbc = SbcEngine::start(state.clone(), cancel.child_token())
+        .await
+        .unwrap();
+    assert!(sbc.realm_local_addr("public").is_some());
+
+    // 运行期热切换到 LanOnly（realm 名变为 "lan"，端口同样复用 127.0.0.1:0）
+    let mut lan_cfg = RuntimeConfig::preset(TopologyMode::LanOnly, "127.0.0.1", None);
+    lan_cfg.realms[0].sip_bind = "127.0.0.1:0".into();
+    lan_cfg.realms[0].rtp_port_min = 37200;
+    lan_cfg.realms[0].rtp_port_max = 37300;
+    state.config.swap(lan_cfg);
+    state.notify_config_changed();
+
+    // 等待 Realm 热重建完成
+    let mut lan_addr = None;
+    for _ in 0..30 {
+        if let Some(a) = sbc.realm_local_addr("lan") {
+            lan_addr = Some(a);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let lan_addr = lan_addr.expect("lan realm must be hot-rebound automatically");
+    assert!(sbc.realm_local_addr("public").is_none());
+
+    // 启动分机 1001 并注册到热重建后的 lan 域
+    let p1_tl = TransportLayer::new(cancel.child_token());
+    let p1_udp = UdpConnection::create_connection(
+        "127.0.0.1:0".parse().unwrap(),
+        None,
+        Some(cancel.child_token()),
+    )
+    .await
+    .unwrap();
+    p1_tl.add_transport(p1_udp.into());
+    let p1_ep = EndpointBuilder::new()
+        .with_cancel_token(cancel.child_token())
+        .with_transport_layer(p1_tl)
+        .with_user_agent("Ext1001")
+        .build();
+    let p1_dl = Arc::new(DialogLayer::new(p1_ep.inner.clone()));
+    let p1_inner = p1_ep.inner.clone();
+    tokio::spawn(async move {
+        let _ = p1_inner.serve().await;
+    });
+    let mut p1_in = p1_ep.incoming_transactions().unwrap();
+    let p1_dl_in = p1_dl.clone();
+    tokio::spawn(async move {
+        while let Some(mut tx) = p1_in.recv().await {
+            if tx.original.method == Method::Invite {
+                let rtp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let port = rtp_sock.local_addr().unwrap().port();
+                let (st_tx, _) = p1_dl_in.new_dialog_state_channel();
+                let dialog = p1_dl_in
+                    .get_or_create_server_invite(&tx, st_tx, None, None)
+                    .unwrap();
+                let mut d_h = dialog.clone();
+                tokio::spawn(async move {
+                    let _ = d_h.handle(&mut tx).await;
+                });
+                dialog
+                    .accept(
+                        Some(vec![Header::ContentType("application/sdp".into())]),
+                        Some(make_sdp("127.0.0.1", port).into_bytes()),
+                    )
+                    .unwrap();
+            } else if let Some(Dialog::Invite(mut d)) = p1_dl_in.match_dialog(&tx) {
+                tokio::spawn(async move {
+                    let _ = d.handle(&mut tx).await;
+                });
+            }
+        }
+    });
+
+    let server_uri = Uri::try_from(format!("sip:{lan_addr}").as_str()).unwrap();
+    let mut reg1 = Registration::new(
+        p1_ep.inner.clone(),
+        Some(Credential {
+            username: "1001".into(),
+            password: "pass".into(),
+            realm: None,
+            auth_username: None,
+        }),
+    );
+    let r1 = reg1.register(server_uri.clone(), Some(120)).await.unwrap();
+    assert_eq!(u16::from(r1.status_code), 200);
+
+    // 启动分机 1002 注册并呼叫 1001
+    let p2_tl = TransportLayer::new(cancel.child_token());
+    let p2_udp = UdpConnection::create_connection(
+        "127.0.0.1:0".parse().unwrap(),
+        None,
+        Some(cancel.child_token()),
+    )
+    .await
+    .unwrap();
+    let p2_addr = p2_udp.get_addr().get_socketaddr().unwrap();
+    p2_tl.add_transport(p2_udp.into());
+    let p2_ep = EndpointBuilder::new()
+        .with_cancel_token(cancel.child_token())
+        .with_transport_layer(p2_tl)
+        .with_user_agent("Ext1002")
+        .build();
+    let p2_dl = Arc::new(DialogLayer::new(p2_ep.inner.clone()));
+    let p2_inner = p2_ep.inner.clone();
+    tokio::spawn(async move {
+        let _ = p2_inner.serve().await;
+    });
+
+    let mut reg2 = Registration::new(
+        p2_ep.inner.clone(),
+        Some(Credential {
+            username: "1002".into(),
+            password: "pass".into(),
+            realm: None,
+            auth_username: None,
+        }),
+    );
+    let r2 = reg2.register(server_uri, Some(120)).await.unwrap();
+    assert_eq!(u16::from(r2.status_code), 200);
+
+    let p2_rtp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (st_tx, _) = p2_dl.new_dialog_state_channel();
+    let (dlg, resp) = tokio::time::timeout(
+        Duration::from_secs(5),
+        p2_dl.do_invite(
+            InviteOption {
+                caller: Uri::try_from(format!("sip:1002@{p2_addr}").as_str()).unwrap(),
+                callee: Uri::try_from(format!("sip:1001@{lan_addr}").as_str()).unwrap(),
+                contact: Uri::try_from(format!("sip:1002@{p2_addr}").as_str()).unwrap(),
+                content_type: Some("application/sdp".into()),
+                offer: Some(
+                    make_sdp("127.0.0.1", p2_rtp.local_addr().unwrap().port()).into_bytes(),
+                ),
+                ..Default::default()
+            },
+            st_tx,
+        ),
+    )
+    .await
+    .expect("1002 -> 1001 INVITE timed out")
+    .expect("1002 -> 1001 INVITE failed");
+    assert_eq!(u16::from(resp.unwrap().status_code), 200);
+    let _ = dlg.bye().await;
+    sbc.stop();
+}
