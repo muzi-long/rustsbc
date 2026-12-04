@@ -129,6 +129,8 @@ pub struct RuntimeConfig {
     pub routes: Vec<RouteConfig>,
     pub registrar: RegistrarConfig,
     pub security: SecurityConfig,
+    /// 可选 HOMER HEP v3 UDP 导出目标（如 127.0.0.1:9060）
+    pub hep_target: Option<String>,
 }
 
 impl Default for RuntimeConfig {
@@ -246,6 +248,22 @@ pub enum RouteTarget {
     Webhook { url: String },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HeaderAction {
+    Add,
+    Set,
+    Remove,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeaderRule {
+    pub action: HeaderAction,
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RouteConfig {
     pub name: String,
@@ -261,6 +279,8 @@ pub struct RouteConfig {
     pub target: RouteTarget,
     #[serde(default = "default_media_mode")]
     pub media_mode: MediaMode,
+    #[serde(default)]
+    pub header_rules: Vec<HeaderRule>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -428,6 +448,7 @@ impl RuntimeConfig {
                                 name: "internal-pbx".into(),
                             },
                             media_mode: MediaMode::Anchor,
+                            header_rules: Vec::new(),
                             enabled: true,
                         },
                         RouteConfig {
@@ -439,11 +460,13 @@ impl RuntimeConfig {
                             callee_pattern: Some(".*".into()),
                             target: RouteTarget::Registrar,
                             media_mode: MediaMode::Anchor,
+                            header_rules: Vec::new(),
                             enabled: true,
                         },
                     ],
                     registrar: RegistrarConfig::default(),
                     security: SecurityConfig::default(),
+                    hep_target: None,
                 }
             }
             TopologyMode::ExtToExt => {
@@ -480,10 +503,12 @@ impl RuntimeConfig {
                         callee_pattern: Some(".*".into()),
                         target: RouteTarget::Registrar,
                         media_mode: MediaMode::Anchor,
+                        header_rules: Vec::new(),
                         enabled: true,
                     }],
                     registrar: RegistrarConfig::default(),
                     security: SecurityConfig::default(),
+                    hep_target: None,
                 }
             }
             TopologyMode::LanOnly | TopologyMode::Custom => Self {
@@ -513,6 +538,7 @@ impl RuntimeConfig {
                     callee_pattern: Some(".*".into()),
                     target: RouteTarget::Registrar,
                     media_mode: MediaMode::Anchor,
+                    header_rules: Vec::new(),
                     enabled: true,
                 }],
                 registrar: RegistrarConfig::default(),
@@ -520,6 +546,7 @@ impl RuntimeConfig {
                     enable_guard: false,
                     ..SecurityConfig::default()
                 },
+                hep_target: None,
             },
         }
     }

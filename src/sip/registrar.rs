@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::config::RuntimeConfig;
 use crate::state::AppState;
 use crate::storage::random_token;
+use crate::webhook::{self, RegisterEventPayload};
 
 const NONCE_TTL: Duration = Duration::from_secs(120);
 
@@ -248,22 +249,31 @@ pub async fn handle_register(
         return;
     }
 
-    // 2. 查 SQLite 本地账号并校验 Digest
-    let account = match state
+    // 2. 查 SQLite 本地账号，未命中且配置了外部 Auth Webhook 时调用外部鉴权
+    let (expected_password, max_contacts, canonical_user) = match state
         .storage
         .find_enabled_account(&typed_auth.username, &realm_name)
     {
-        Ok(Some(acc)) => acc,
+        Ok(Some(acc)) => (acc.password, acc.max_contacts, acc.username),
         Ok(None) => {
-            on_auth_failed(
-                &state,
-                &cfg,
-                src_addr,
-                &typed_auth.username,
-                "account_not_found",
-            );
-            let _ = tx.reply(StatusCode::Forbidden).await;
-            return;
+            if let Some(url) = cfg.registrar.auth_webhook_url.as_deref()
+                && !url.trim().is_empty()
+                && let Some(ext) =
+                    webhook::fetch_auth_account(url, &typed_auth.username, &realm_name).await
+                && ext.enabled
+            {
+                (ext.password, ext.max_contacts, typed_auth.username.clone())
+            } else {
+                on_auth_failed(
+                    &state,
+                    &cfg,
+                    src_addr,
+                    &typed_auth.username,
+                    "account_not_found",
+                );
+                let _ = tx.reply(StatusCode::Forbidden).await;
+                return;
+            }
         }
         Err(e) => {
             warn!(error = %e, "query sip_accounts failed");
@@ -274,7 +284,7 @@ pub async fn handle_register(
 
     if !verify_digest(
         &typed_auth,
-        &account.password,
+        &expected_password,
         &Method::Register,
         &raw_auth_val,
     ) {
@@ -309,15 +319,30 @@ pub async fn handle_register(
         };
         let total = state
             .locations
-            .unregister(&account.username, unregister_key, src_addr);
+            .unregister(&canonical_user, unregister_key, src_addr);
         state
             .active_registrations
             .store(total as u64, Ordering::Relaxed);
         info!(
             realm = %realm_name,
-            user = %account.username,
+            user = %canonical_user,
             "SIP user unregistered"
         );
+        if let Some(url) = cfg.registrar.event_webhook_url.clone()
+            && !url.trim().is_empty()
+        {
+            webhook::emit_register_event(
+                url,
+                RegisterEventPayload {
+                    event: "unregister".into(),
+                    username: canonical_user.clone(),
+                    realm: realm_name.clone(),
+                    target_addr: src_addr.map(|a| a.to_string()).unwrap_or_default(),
+                    expires: 0,
+                    user_agent: String::new(),
+                },
+            );
+        }
         let _ = tx
             .reply_with(StatusCode::OK, vec![Header::Expires(0.into())], None)
             .await;
@@ -334,7 +359,7 @@ pub async fn handle_register(
     };
 
     let contact_uri =
-        contact_uri_opt.unwrap_or_else(|| format!("sip:{}@{target_addr}", account.username));
+        contact_uri_opt.unwrap_or_else(|| format!("sip:{canonical_user}@{target_addr}"));
 
     let user_agent = tx
         .original
@@ -349,27 +374,43 @@ pub async fn handle_register(
     let now = Utc::now();
     let binding = LocationBinding {
         id: Uuid::new_v4().to_string(),
-        username: account.username.clone(),
+        username: canonical_user.clone(),
         realm: realm_name.clone(),
         contact_uri: contact_uri.clone(),
         target_addr,
-        user_agent,
+        user_agent: user_agent.clone(),
         registered_at: now,
         expires_at: now + chrono::Duration::seconds(granted as i64),
     };
 
-    let total = state.locations.upsert(binding, account.max_contacts);
+    let total = state.locations.upsert(binding, max_contacts);
     state
         .active_registrations
         .store(total as u64, Ordering::Relaxed);
 
     info!(
         realm = %realm_name,
-        user = %account.username,
+        user = %canonical_user,
         %target_addr,
         expires = granted,
         "SIP user registered"
     );
+
+    if let Some(url) = cfg.registrar.event_webhook_url.clone()
+        && !url.trim().is_empty()
+    {
+        webhook::emit_register_event(
+            url,
+            RegisterEventPayload {
+                event: "register".into(),
+                username: canonical_user,
+                realm: realm_name,
+                target_addr: target_addr.to_string(),
+                expires: granted,
+                user_agent,
+            },
+        );
+    }
 
     let reply_contact = format!("<{contact_uri}>;expires={granted}");
     let _ = tx

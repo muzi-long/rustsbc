@@ -10,6 +10,7 @@ RUN npm run build
 FROM rust:1.92-bookworm AS rust-builder
 ARG CARGO_MIRROR=rsproxy
 WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
 RUN if [ "$CARGO_MIRROR" = "rsproxy" ]; then \
       mkdir -p /usr/local/cargo && \
       printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n' > /usr/local/cargo/config.toml; \

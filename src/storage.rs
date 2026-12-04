@@ -185,6 +185,13 @@ impl Storage {
                 ended_at TEXT NOT NULL,
                 duration_secs INTEGER NOT NULL DEFAULT 0,
                 hangup_cause TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS tls_certs (
+                name TEXT PRIMARY KEY,
+                cert_pem TEXT NOT NULL,
+                key_pem TEXT NOT NULL,
+                is_self_signed INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
             );",
         )?;
         Ok(())
@@ -567,6 +574,69 @@ impl Storage {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn ensure_default_tls_cert(&self) -> Result<crate::tls::TlsCertBundle> {
+        if let Some(existing) = self.get_tls_cert("default")? {
+            return Ok(existing);
+        }
+        let (cert_pem, key_pem) = crate::tls::generate_self_signed(&[])?;
+        self.save_tls_cert("default", &cert_pem, &key_pem, true)
+    }
+
+    pub fn get_tls_cert(&self, name: &str) -> Result<Option<crate::tls::TlsCertBundle>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.query_row(
+            "SELECT name, cert_pem, key_pem, is_self_signed, updated_at FROM tls_certs WHERE name = ?1",
+            params![name],
+            |r| {
+                let ss: i64 = r.get(3)?;
+                Ok(crate::tls::TlsCertBundle {
+                    name: r.get(0)?,
+                    cert_pem: r.get(1)?,
+                    key_pem: r.get(2)?,
+                    is_self_signed: ss != 0,
+                    updated_at: r.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn save_tls_cert(
+        &self,
+        name: &str,
+        cert_pem: &str,
+        key_pem: &str,
+        is_self_signed: bool,
+    ) -> Result<crate::tls::TlsCertBundle> {
+        crate::tls::validate_pem_pair(cert_pem, key_pem)?;
+        let updated_at = now_iso();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO tls_certs (name, cert_pem, key_pem, is_self_signed, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(name) DO UPDATE SET
+               cert_pem = excluded.cert_pem,
+               key_pem = excluded.key_pem,
+               is_self_signed = excluded.is_self_signed,
+               updated_at = excluded.updated_at",
+            params![
+                name,
+                cert_pem,
+                key_pem,
+                if is_self_signed { 1 } else { 0 },
+                updated_at
+            ],
+        )?;
+        Ok(crate::tls::TlsCertBundle {
+            name: name.to_string(),
+            cert_pem: cert_pem.to_string(),
+            key_pem: key_pem.to_string(),
+            is_self_signed,
+            updated_at,
+        })
     }
 }
 

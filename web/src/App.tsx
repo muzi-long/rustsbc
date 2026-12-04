@@ -23,12 +23,14 @@ import {
   ConfigEnvelope,
   getToken,
   OnlineRegistration,
+  PeerHealth,
   RevisionSummary,
   SecurityBan,
   setToken,
   SipAccount,
   SipTraceEvent,
   SystemStatus,
+  TlsCertInfo,
   TopologyMode,
 } from './api'
 
@@ -54,6 +56,16 @@ export default function App() {
   const [traces, setTraces] = useState<SipTraceEvent[]>([])
   const [traceFilter, setTraceFilter] = useState('')
   const [selectedTrace, setSelectedTrace] = useState<SipTraceEvent | null>(null)
+  const [peerHealth, setPeerHealth] = useState<PeerHealth[]>([])
+  const [certInfo, setCertInfo] = useState<TlsCertInfo | null>(null)
+  const [certPem, setCertPem] = useState('')
+  const [keyPem, setKeyPem] = useState('')
+  const [certSans, setCertSans] = useState('')
+  const [simRealm, setSimRealm] = useState('public')
+  const [simCaller, setSimCaller] = useState('1001')
+  const [simCallee, setSimCallee] = useState('9000')
+  const [simSourceIp, setSimSourceIp] = useState('')
+  const [simResult, setSimResult] = useState<string>('')
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
 
   // Topology preset form
@@ -78,7 +90,7 @@ export default function App() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [st, cfg, revs, accs, bn, cls, cdrList, regList, trList] = await Promise.all([
+      const [st, cfg, revs, accs, bn, cls, cdrList, regList, trList, phList, cert] = await Promise.all([
         api.status(),
         api.getConfig(),
         api.listRevisions(),
@@ -88,6 +100,8 @@ export default function App() {
         api.listCdrs(),
         api.listRegistrations(),
         api.listTraces(traceFilter),
+        api.listPeerHealth(),
+        api.getCert(),
       ])
       setStatus(st)
       setCfgEnv(cfg)
@@ -99,6 +113,8 @@ export default function App() {
       setCdrs(cdrList)
       setRegs(regList)
       setTraces(trList)
+      setPeerHealth(phList)
+      setCertInfo(cert)
     } catch (e) {
       if (e instanceof Error && e.message === 'UNAUTHORIZED') {
         setAuthed(false)
@@ -429,6 +445,54 @@ export default function App() {
                 </table>
               </div>
             </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+              <h3 className="text-sm font-semibold mb-3">上游对端 OPTIONS 探活状态（Peers Health）</h3>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-2 pr-4">线路名称</th>
+                      <th className="py-2 pr-4">所属域</th>
+                      <th className="py-2 pr-4">目标地址</th>
+                      <th className="py-2 pr-4">状态</th>
+                      <th className="py-2 pr-4">RTT</th>
+                      <th className="py-2 pr-4">最近探测</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70 font-mono">
+                    {peerHealth.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-5 text-center text-slate-500 font-sans">
+                          暂无 OPTIONS 探活数据（启用 Peer 的 options_ping 后自动采集）
+                        </td>
+                      </tr>
+                    ) : (
+                      peerHealth.map((p) => (
+                        <tr key={p.name}>
+                          <td className="py-2.5 pr-4 text-slate-200">{p.name}</td>
+                          <td className="py-2.5 pr-4">{p.realm}</td>
+                          <td className="py-2.5 pr-4">{p.target}</td>
+                          <td className="py-2.5 pr-4">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] ${
+                                p.online
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : 'bg-rose-500/15 text-rose-300'
+                              }`}
+                            >
+                              {p.online ? 'ONLINE' : `OFFLINE (${p.consecutive_failures})`}
+                            </span>
+                          </td>
+                          <td className="py-2.5 pr-4">{p.rtt_ms != null ? `${p.rtt_ms}ms` : '-'}</td>
+                          <td className="py-2.5 pr-4 text-slate-400">{p.last_checked_at}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
           </div>
         )}
 
@@ -605,6 +669,64 @@ export default function App() {
                   生成并应用预设
                 </button>
               </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
+              <div className="text-sm font-semibold">在线路由模拟测试（Route Simulator）</div>
+              <div className="grid grid-cols-1 md:grid-cols-5 gap-3 items-end">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">入局 Realm</label>
+                  <input
+                    value={simRealm}
+                    onChange={(e) => setSimRealm(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">来源 IP（可选）</label>
+                  <input
+                    value={simSourceIp}
+                    onChange={(e) => setSimSourceIp(e.target.value)}
+                    placeholder="172.16.0.10"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">主叫号码</label>
+                  <input
+                    value={simCaller}
+                    onChange={(e) => setSimCaller(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">被叫号码</label>
+                  <input
+                    value={simCallee}
+                    onChange={(e) => setSimCallee(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <button
+                  onClick={async () => {
+                    const res = await api.testRoute({
+                      inbound_realm: simRealm,
+                      source_ip: simSourceIp || undefined,
+                      caller: simCaller,
+                      callee: simCallee,
+                    })
+                    setSimResult(JSON.stringify(res, null, 2))
+                  }}
+                  className="rounded-lg bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 cursor-pointer"
+                >
+                  模拟匹配
+                </button>
+              </div>
+              {simResult && (
+                <pre className="rounded-lg bg-slate-950 border border-slate-800 p-3 text-xs font-mono text-emerald-300 overflow-x-auto">
+                  {simResult}
+                </pre>
+              )}
             </div>
 
             <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
@@ -999,6 +1121,69 @@ export default function App() {
                   )}
                 </tbody>
               </table>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-semibold">SIP TLS 证书管理（支持热重载）</h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    当前状态：{certInfo ? (certInfo.is_self_signed ? '自动自签证书' : '自定义上传证书') : '-'} · 更新于 {certInfo?.updated_at ?? '-'}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    value={certSans}
+                    onChange={(e) => setCertSans(e.target.value)}
+                    placeholder="额外 SAN 域名/IP（逗号分隔）"
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs w-56"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const sans = certSans.split(',').map((s) => s.trim()).filter(Boolean)
+                      const info = await api.regenerateCert(sans)
+                      setCertInfo(info)
+                      notify('ok', '已重新生成自签证书并热重载 TLS 监听')
+                    }}
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs hover:bg-slate-800 cursor-pointer"
+                  >
+                    重建自签证书
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <textarea
+                  value={certPem}
+                  onChange={(e) => setCertPem(e.target.value)}
+                  rows={5}
+                  placeholder="-----BEGIN CERTIFICATE-----"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 p-2.5 font-mono text-xs"
+                />
+                <textarea
+                  value={keyPem}
+                  onChange={(e) => setKeyPem(e.target.value)}
+                  rows={5}
+                  placeholder="-----BEGIN PRIVATE KEY-----"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 p-2.5 font-mono text-xs"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const info = await api.putCert(certPem, keyPem)
+                    setCertInfo(info)
+                    setCertPem('')
+                    setKeyPem('')
+                    notify('ok', '自定义 TLS 证书已保存并热生效')
+                  } catch (e) {
+                    notify('err', e instanceof Error ? e.message : '证书校验失败')
+                  }
+                }}
+                className="rounded-lg bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 cursor-pointer"
+              >
+                上传并热重载证书
+              </button>
             </div>
           </div>
         )}

@@ -276,10 +276,12 @@ async fn end_to_end_b2bua_dual_realm_failover_rtp_and_cdr() {
                 name: "pbx-pool".into(),
             },
             media_mode: MediaMode::Anchor,
+            header_rules: Vec::new(),
             enabled: true,
         }],
         registrar: RegistrarConfig::default(),
         security: SecurityConfig::default(),
+        hep_target: None,
     };
     runtime_cfg.validate().unwrap();
 

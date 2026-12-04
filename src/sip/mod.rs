@@ -1,4 +1,5 @@
 pub mod b2bua;
+pub mod health;
 pub mod registrar;
 pub mod router;
 
@@ -15,7 +16,11 @@ use rsipstack::sip::prelude::HeadersExt;
 use rsipstack::sip::{Header, Method, StatusCode};
 use rsipstack::transaction::{Endpoint, TransactionReceiver};
 use rsipstack::transport::udp::UdpConnection;
-use rsipstack::transport::{SipConnection, TcpListenerConnection, TransportLayer};
+use rsipstack::transport::{
+    SipConnection, TcpListenerConnection, TlsConfig, TlsListenerConnection, TransportLayer,
+    WebSocketListenerConnection,
+};
+use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -40,7 +45,7 @@ pub struct RealmRuntime {
 }
 
 impl RealmRuntime {
-    async fn bind(cfg: &RealmConfig) -> Result<Self> {
+    async fn bind(cfg: &RealmConfig, state: &AppState) -> Result<Self> {
         let cancel = CancellationToken::new();
         let transport_layer = TransportLayer::new(cancel.clone());
 
@@ -78,6 +83,48 @@ impl RealmRuntime {
                 .await
                 .with_context(|| format!("Realm {} 绑定 SIP TCP {} 失败", cfg.name, tcp_bind))?;
             transport_layer.add_transport(tcp.into());
+        }
+
+        if cfg.transports.contains(&SipTransport::Tls)
+            && let Some(tls_str) = &cfg.tls_bind
+            && !tls_str.trim().is_empty()
+        {
+            let tls_addr: SocketAddr = tls_str
+                .parse()
+                .with_context(|| format!("Realm {} tls_bind 解析失败: {tls_str}", cfg.name))?;
+            let cert_bundle = state.storage.ensure_default_tls_cert()?;
+            let tls_ext = external.map(|e| SocketAddr::new(e.ip(), tls_addr.port()));
+            let tls_cfg = TlsConfig {
+                cert: Some(cert_bundle.cert_pem.into_bytes()),
+                key: Some(cert_bundle.key_pem.into_bytes()),
+                client_cert: None,
+                client_key: None,
+                ca_certs: None,
+                sni_hostname: None,
+            };
+            let tls_listener = TlsListenerConnection::new(tls_addr, tls_ext, tls_cfg)
+                .await
+                .with_context(|| format!("Realm {} 绑定 SIP TLS {} 失败", cfg.name, tls_addr))?;
+            state.register_tls_listener(tls_listener.clone());
+            transport_layer.add_transport(tls_listener.into());
+            info!(realm = %cfg.name, %tls_addr, "SIP TLS listener bound");
+        }
+
+        let want_ws = cfg.transports.contains(&SipTransport::Ws);
+        let want_wss = cfg.transports.contains(&SipTransport::Wss);
+        if (want_ws || want_wss)
+            && let Some(ws_str) = &cfg.wss_bind
+            && !ws_str.trim().is_empty()
+        {
+            let ws_addr: SocketAddr = ws_str
+                .parse()
+                .with_context(|| format!("Realm {} wss_bind 解析失败: {ws_str}", cfg.name))?;
+            let ws_ext = external.map(|e| SocketAddr::new(e.ip(), ws_addr.port()));
+            let ws_listener = WebSocketListenerConnection::new(ws_addr, ws_ext, want_wss)
+                .await
+                .with_context(|| format!("Realm {} 绑定 SIP WS/WSS {} 失败", cfg.name, ws_addr))?;
+            transport_layer.add_transport(ws_listener.into());
+            info!(realm = %cfg.name, %ws_addr, secure = want_wss, "SIP WebSocket listener bound");
         }
 
         let local_addr = SocketAddr::new(sip_bind.ip(), bound_port);
@@ -145,7 +192,7 @@ impl RealmRuntime {
     }
 }
 
-/// 多 Realm SIP/B2BUA 运行引擎。
+/// 多 Realm SIP/B2BUA/Registrar 运行引擎。
 pub struct SbcEngine {
     realms: Arc<HashMap<String, Arc<RealmRuntime>>>,
     shutdown: CancellationToken,
@@ -156,7 +203,7 @@ impl SbcEngine {
         let cfg = state.config.load();
         let mut realms_map = HashMap::new();
         for rc in cfg.realms.iter().filter(|r| r.enabled) {
-            let rt = Arc::new(RealmRuntime::bind(rc).await?);
+            let rt = Arc::new(RealmRuntime::bind(rc, &state).await?);
             realms_map.insert(rc.name.clone(), rt);
         }
         let realms = Arc::new(realms_map);
@@ -179,18 +226,37 @@ impl SbcEngine {
             tokio::spawn(incoming_loop(incoming, realm.clone(), ctx.clone()));
         }
 
+        // 启动上游 Peer OPTIONS 健康探活
+        health::spawn_health_prober(state.clone(), shutdown.clone());
+
+        // 后台：Location 过期清理 + UDP NAT 保活 + 优雅停机
         let shutdown_realms = realms.clone();
         let shutdown_state = state.clone();
         let token = shutdown.clone();
         tokio::spawn(async move {
             let mut prune_tick = tokio::time::interval(std::time::Duration::from_secs(10));
+            let mut keepalive_tick = tokio::time::interval(std::time::Duration::from_secs(25));
+            let ka_sock = UdpSocket::bind("0.0.0.0:0").await.ok();
             prune_tick.tick().await;
+            keepalive_tick.tick().await;
             loop {
                 tokio::select! {
                     _ = token.cancelled() => break,
                     _ = prune_tick.tick() => {
                         let remaining = shutdown_state.locations.prune_expired();
                         shutdown_state.active_registrations.store(remaining as u64, Ordering::Relaxed);
+                    }
+                    _ = keepalive_tick.tick() => {
+                        let live_cfg = shutdown_state.config.load();
+                        if live_cfg.registrar.nat_keepalive_secs > 0
+                            && let Some(ref sock) = ka_sock
+                        {
+                            for reg in shutdown_state.locations.list_all() {
+                                if let Ok(addr) = reg.target_addr.parse::<SocketAddr>() {
+                                    let _ = sock.send_to(b"\r\n\r\n", addr).await;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -232,7 +298,6 @@ async fn incoming_loop(
         let src_addr = extract_source_addr(&tx.original);
         let src_ip = src_addr.map(|a| a.ip());
 
-        // 记录入局 SIP 信令追踪（OPTIONS 跳过避免刷屏）
         if method != Method::Options {
             let call_id = tx
                 .original
@@ -253,7 +318,7 @@ async fn incoming_loop(
                 .and_then(|h| h.uri().ok())
                 .and_then(|u| u.user().map(ToString::to_string))
                 .unwrap_or_default();
-            ctx.state.traces.record(
+            ctx.state.traces.record_with_hep(
                 "in",
                 &realm.name,
                 &call_id,
@@ -264,10 +329,10 @@ async fn incoming_loop(
                     .map(|a| a.to_string())
                     .unwrap_or_else(|| "unknown".into()),
                 tx.original.to_string(),
+                cfg.hep_target.as_deref(),
             );
         }
 
-        // 1. 入口边界安全护卫（非对话内请求，命中即静默丢弃）
         if !in_dialog
             && method != Method::Ack
             && let Some(ip) = src_ip
@@ -282,7 +347,6 @@ async fn incoming_loop(
             }
         }
 
-        // 2. 排空模式：拒绝新呼入与探活
         if !in_dialog
             && matches!(method, Method::Invite | Method::Options)
             && ctx.state.is_draining()
@@ -301,7 +365,6 @@ async fn incoming_loop(
             continue;
         }
 
-        // 3. SIP REGISTER -> 内置 Registrar（Digest 鉴权 + NAT Location 绑定）
         if method == Method::Register && !in_dialog {
             let st = ctx.state.clone();
             let rname = realm.name.clone();
@@ -311,13 +374,11 @@ async fn incoming_loop(
             continue;
         }
 
-        // 4. 新呼入 INVITE -> 启动 B2BUA 双腿会话
         if method == Method::Invite && !in_dialog {
             b2bua::handle_inbound_invite(ctx.clone(), realm.clone(), cfg, src_ip, tx).await;
             continue;
         }
 
-        // 4. 对话内请求（BYE / ACK / CANCEL / re-INVITE / UPDATE / INFO）分发给对应 Dialog
         if let Some(Dialog::Invite(mut dialog)) = realm.dialog_layer.match_dialog(&tx) {
             tokio::spawn(async move {
                 if let Err(e) = dialog.handle(&mut tx).await {
@@ -327,7 +388,6 @@ async fn incoming_loop(
             continue;
         }
 
-        // 5. 其他对话外请求
         let status = match method {
             Method::Ack => continue,
             Method::Options => StatusCode::OK,

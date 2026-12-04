@@ -133,6 +133,23 @@ export interface SipTraceEvent {
   raw_message: string
 }
 
+export interface PeerHealth {
+  name: string
+  realm: string
+  target: string
+  online: boolean
+  rtt_ms?: number | null
+  consecutive_failures: number
+  last_checked_at: string
+}
+
+export interface TlsCertInfo {
+  name: string
+  is_self_signed: boolean
+  cert_pem_preview: string
+  updated_at: string
+}
+
 const TOKEN_KEY = 'rustsbc_token'
 
 export function getToken(): string | null {
@@ -224,4 +241,31 @@ export const api = {
   kickRegistration: (id: string) => request(`/registrations/${id}`, { method: 'DELETE' }),
   listTraces: (q = '') =>
     request<SipTraceEvent[]>(`/traces?limit=150${q ? `&q=${encodeURIComponent(q)}` : ''}`),
+  importToml: (toml: string, note: string) =>
+    request<ConfigEnvelope>('/config/import', {
+      method: 'POST',
+      body: JSON.stringify({ toml, note }),
+    }),
+  testRoute: (payload: {
+    inbound_realm: string
+    source_ip?: string
+    caller: string
+    callee: string
+  }) =>
+    request<Record<string, unknown>>('/routes/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listPeerHealth: () => request<PeerHealth[]>('/peers/status'),
+  getCert: () => request<TlsCertInfo>('/certs'),
+  putCert: (cert_pem: string, key_pem: string) =>
+    request<TlsCertInfo>('/certs', {
+      method: 'PUT',
+      body: JSON.stringify({ cert_pem, key_pem }),
+    }),
+  regenerateCert: (sans: string[]) =>
+    request<TlsCertInfo>('/certs/regenerate', {
+      method: 'POST',
+      body: JSON.stringify({ sans }),
+    }),
 }

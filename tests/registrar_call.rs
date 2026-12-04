@@ -90,10 +90,12 @@ async fn end_to_end_register_digest_auth_and_call_to_registered_user() {
             callee_pattern: Some(".*".into()),
             target: RouteTarget::Registrar,
             media_mode: MediaMode::Anchor,
+            header_rules: Vec::new(),
             enabled: true,
         }],
         registrar: RegistrarConfig::default(),
         security: SecurityConfig::default(),
+        hep_target: None,
     };
     runtime_cfg.validate().unwrap();
 

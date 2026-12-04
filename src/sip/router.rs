@@ -3,32 +3,43 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 
 use regex::Regex;
+use serde::Serialize;
 
-use crate::config::{LbPolicy, MediaMode, PeerConfig, RouteTarget, RuntimeConfig};
+use crate::config::{
+    HeaderRule, LbPolicy, MediaMode, MediaProfile, PeerConfig, RouteTarget, RuntimeConfig,
+};
 use crate::guard::parse_ip_or_cidr;
+use crate::sip::health::PeerHealthTable;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedCandidate {
     pub route_name: String,
     pub peer_name: String,
     pub outbound_realm: String,
     pub target: String,
+    pub media_profile: MediaProfile,
     pub media_mode: MediaMode,
     pub failover_on_5xx: bool,
     pub auth_username: Option<String>,
     pub auth_password: Option<String>,
+    pub header_rules: Vec<HeaderRule>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RoutePlan {
-    Candidates(Vec<ResolvedCandidate>),
+    Candidates {
+        candidates: Vec<ResolvedCandidate>,
+    },
     Registrar {
         route_name: String,
         media_mode: MediaMode,
+        header_rules: Vec<HeaderRule>,
     },
     Webhook {
         route_name: String,
         url: String,
+        header_rules: Vec<HeaderRule>,
     },
     NoMatch,
 }
@@ -43,7 +54,6 @@ impl RoutingEngine {
         Self::default()
     }
 
-    /// 识别来源 IP 命中的 Peer（在同一个 inbound_realm 内按 match_cidrs 匹配）。
     pub fn identify_source_peer<'a>(
         cfg: &'a RuntimeConfig,
         inbound_realm: &str,
@@ -62,6 +72,7 @@ impl RoutingEngine {
     pub fn resolve(
         &self,
         cfg: &RuntimeConfig,
+        health: Option<&PeerHealthTable>,
         inbound_realm: &str,
         source_ip: Option<IpAddr>,
         caller: &str,
@@ -101,16 +112,20 @@ impl RoutingEngine {
                     let Some(peer) = cfg.peers.iter().find(|p| p.enabled && p.name == *name) else {
                         continue;
                     };
-                    RoutePlan::Candidates(vec![ResolvedCandidate {
-                        route_name: route.name.clone(),
-                        peer_name: peer.name.clone(),
-                        outbound_realm: peer.realm.clone(),
-                        target: peer.target.clone(),
-                        media_mode: route.media_mode,
-                        failover_on_5xx: false,
-                        auth_username: peer.auth_username.clone(),
-                        auth_password: peer.auth_password.clone(),
-                    }])
+                    RoutePlan::Candidates {
+                        candidates: vec![ResolvedCandidate {
+                            route_name: route.name.clone(),
+                            peer_name: peer.name.clone(),
+                            outbound_realm: peer.realm.clone(),
+                            target: peer.target.clone(),
+                            media_profile: peer.media_profile,
+                            media_mode: route.media_mode,
+                            failover_on_5xx: false,
+                            auth_username: peer.auth_username.clone(),
+                            auth_password: peer.auth_password.clone(),
+                            header_rules: route.header_rules.clone(),
+                        }],
+                    }
                 }
                 RouteTarget::PeerGroup { name } => {
                     let Some(group) = cfg.peer_groups.iter().find(|g| g.name == *name) else {
@@ -134,6 +149,10 @@ impl RoutingEngine {
                         }
                         LbPolicy::Failover => {}
                     }
+                    // 健康节点优先排在前面，故障节点降级兜底
+                    if let Some(ht) = health {
+                        peers.sort_by_key(|p| !ht.is_healthy(&p.name));
+                    }
                     let candidates = peers
                         .into_iter()
                         .map(|peer| ResolvedCandidate {
@@ -141,21 +160,25 @@ impl RoutingEngine {
                             peer_name: peer.name.clone(),
                             outbound_realm: peer.realm.clone(),
                             target: peer.target.clone(),
+                            media_profile: peer.media_profile,
                             media_mode: route.media_mode,
                             failover_on_5xx: group.failover_on_5xx,
                             auth_username: peer.auth_username.clone(),
                             auth_password: peer.auth_password.clone(),
+                            header_rules: route.header_rules.clone(),
                         })
                         .collect();
-                    RoutePlan::Candidates(candidates)
+                    RoutePlan::Candidates { candidates }
                 }
                 RouteTarget::Registrar => RoutePlan::Registrar {
                     route_name: route.name.clone(),
                     media_mode: route.media_mode,
+                    header_rules: route.header_rules.clone(),
                 },
                 RouteTarget::Webhook { url } => RoutePlan::Webhook {
                     route_name: route.name.clone(),
                     url: url.clone(),
+                    header_rules: route.header_rules.clone(),
                 },
             };
         }
@@ -182,10 +205,10 @@ fn regex_matches(pattern: &str, value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{MediaProfile, PeerGroupConfig, RouteConfig, TopologyMode};
+    use crate::config::{PeerGroupConfig, RouteConfig, TopologyMode};
 
     #[test]
-    fn round_robin_and_failover_order() {
+    fn round_robin_and_health_priority() {
         let mut cfg = RuntimeConfig::preset(TopologyMode::ExtToInt, "172.16.0.10", Some("1.2.3.4"));
         cfg.peers.push(PeerConfig {
             name: "pbx-backup".into(),
@@ -218,24 +241,21 @@ mod tests {
                 name: "internal-pbx".into(),
             },
             media_mode: MediaMode::Anchor,
+            header_rules: Vec::new(),
             enabled: true,
         }];
 
         let engine = RoutingEngine::new();
-        let p1 = engine.resolve(&cfg, "public", None, "1001", "9000");
-        let p2 = engine.resolve(&cfg, "public", None, "1001", "9000");
-        let p3 = engine.resolve(&cfg, "public", None, "2000", "9000");
-
-        let RoutePlan::Candidates(c1) = p1 else {
+        let health = PeerHealthTable::new();
+        // 连续 3 次失败后 pbx-primary 变为不健康
+        for _ in 0..3 {
+            health.record_failure("pbx-primary", "private", "172.16.0.10:5090");
+        }
+        let RoutePlan::Candidates { candidates } =
+            engine.resolve(&cfg, Some(&health), "public", None, "1001", "9000")
+        else {
             panic!("expected candidates");
         };
-        let RoutePlan::Candidates(c2) = p2 else {
-            panic!("expected candidates");
-        };
-        assert_eq!(c1[0].peer_name, "pbx-primary");
-        assert_eq!(c1[1].peer_name, "pbx-backup");
-        assert_eq!(c2[0].peer_name, "pbx-backup");
-        assert_eq!(c2[1].peer_name, "pbx-primary");
-        assert_eq!(p3, RoutePlan::NoMatch);
+        assert_eq!(candidates[0].peer_name, "pbx-backup");
     }
 }

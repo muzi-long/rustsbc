@@ -60,7 +60,7 @@ main:
         image: rust:1.92-bookworm
         script:
           - printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n' > /usr/local/cargo/config.toml
-          - apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          - apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           - rustup target add aarch64-unknown-linux-gnu
           - export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
           - |

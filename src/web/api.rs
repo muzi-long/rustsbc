@@ -9,6 +9,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{RuntimeConfig, TopologyMode};
+use crate::sip::router::RoutingEngine;
 use crate::state::AppState;
 use crate::storage::NewSipAccount;
 use crate::web::auth::{Claims, sign_token};
@@ -27,6 +28,11 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/config/rollback/{revision}", post(rollback_config))
         .route("/config/apply-preset", post(apply_preset))
         .route("/config/export", get(export_config_toml))
+        .route("/config/import", post(import_config_toml))
+        .route("/routes/test", post(test_route))
+        .route("/peers/status", get(list_peer_health))
+        .route("/certs", get(get_cert).put(put_cert))
+        .route("/certs/regenerate", post(regenerate_cert))
         .route("/accounts", get(list_accounts).post(create_account))
         .route("/accounts/{id}", delete(delete_account))
         .route("/security/bans", get(list_bans).post(add_ban))
@@ -252,6 +258,132 @@ async fn export_config_toml(
         [("content-type", "application/toml; charset=utf-8")],
         body,
     ))
+}
+
+#[derive(Deserialize)]
+struct ImportTomlReq {
+    toml: String,
+    #[serde(default)]
+    note: String,
+}
+
+async fn import_config_toml(
+    claims: Claims,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ImportTomlReq>,
+) -> Result<Json<ConfigEnvelope>, (StatusCode, Json<ApiError>)> {
+    let cfg: RuntimeConfig = toml::from_str(&req.toml)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("TOML 解析失败: {e}")))?;
+    cfg.validate()
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let note = if req.note.trim().is_empty() {
+        "导入 TOML 配置"
+    } else {
+        req.note.trim()
+    };
+    let rev = state
+        .storage
+        .save_config(&cfg, note, &claims.sub)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.config.swap(cfg.clone());
+    state.active_revision.store(rev, Ordering::Relaxed);
+    Ok(Json(ConfigEnvelope {
+        revision: rev,
+        config: cfg,
+    }))
+}
+
+#[derive(Deserialize)]
+struct RouteTestReq {
+    inbound_realm: String,
+    #[serde(default)]
+    source_ip: Option<String>,
+    caller: String,
+    callee: String,
+}
+
+async fn test_route(
+    _claims: Claims,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RouteTestReq>,
+) -> impl IntoResponse {
+    let cfg = state.config.load();
+    let src_ip = req
+        .source_ip
+        .as_deref()
+        .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok());
+    let engine = RoutingEngine::new();
+    let plan = engine.resolve(
+        &cfg,
+        Some(&state.peer_health),
+        &req.inbound_realm,
+        src_ip,
+        &req.caller,
+        &req.callee,
+    );
+    Json(plan)
+}
+
+async fn list_peer_health(
+    _claims: Claims,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    Json(state.peer_health.list_all())
+}
+
+async fn get_cert(
+    _claims: Claims,
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let bundle = state
+        .storage
+        .ensure_default_tls_cert()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(bundle.to_info()))
+}
+
+#[derive(Deserialize)]
+struct PutCertReq {
+    cert_pem: String,
+    key_pem: String,
+}
+
+async fn put_cert(
+    _claims: Claims,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PutCertReq>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let bundle = state
+        .storage
+        .save_tls_cert("default", &req.cert_pem, &req.key_pem, false)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    state
+        .reload_tls_certs(bundle.cert_pem.as_bytes(), bundle.key_pem.as_bytes())
+        .await;
+    Ok(Json(bundle.to_info()))
+}
+
+#[derive(Deserialize)]
+struct RegenCertReq {
+    #[serde(default)]
+    sans: Vec<String>,
+}
+
+async fn regenerate_cert(
+    _claims: Claims,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RegenCertReq>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let (cert_pem, key_pem) = crate::tls::generate_self_signed(&req.sans)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let bundle = state
+        .storage
+        .save_tls_cert("default", &cert_pem, &key_pem, true)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state
+        .reload_tls_certs(bundle.cert_pem.as_bytes(), bundle.key_pem.as_bytes())
+        .await;
+    Ok(Json(bundle.to_info()))
 }
 
 async fn list_accounts(

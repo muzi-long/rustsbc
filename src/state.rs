@@ -3,12 +3,15 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
+use rsipstack::transport::TlsListenerConnection;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{RuntimeConfig, SharedConfig};
 use crate::guard::EdgeGuard;
 use crate::media::rtp::{MediaBridge, MediaStats};
+use crate::media::webrtc::WebRtcBridge;
+use crate::sip::health::PeerHealthTable;
 use crate::sip::registrar::LocationStore;
 use crate::storage::Storage;
 use crate::trace::SipTraceBuffer;
@@ -51,6 +54,21 @@ pub struct ActiveCallSnapshot {
     pub media: MediaStats,
 }
 
+#[derive(Clone)]
+pub enum ActiveMedia {
+    Plain(Arc<MediaBridge>),
+    WebRtc(Arc<WebRtcBridge>),
+}
+
+impl ActiveMedia {
+    pub fn stats(&self) -> MediaStats {
+        match self {
+            Self::Plain(b) => b.stats(),
+            Self::WebRtc(b) => b.stats(),
+        }
+    }
+}
+
 pub struct ActiveCallRecord {
     pub id: String,
     pub call_id: String,
@@ -63,7 +81,7 @@ pub struct ActiveCallRecord {
     pub media_mode: String,
     pub started_at: DateTime<Utc>,
     pub answered_at: Option<DateTime<Utc>>,
-    pub bridge: Option<Arc<MediaBridge>>,
+    pub media: Option<ActiveMedia>,
     pub hangup: CancellationToken,
 }
 
@@ -73,6 +91,7 @@ pub struct AppState {
     pub guard: Arc<EdgeGuard>,
     pub locations: Arc<LocationStore>,
     pub traces: Arc<SipTraceBuffer>,
+    pub peer_health: Arc<PeerHealthTable>,
     pub jwt_secret: String,
     pub started_at: DateTime<Utc>,
     pub active_revision: AtomicI64,
@@ -82,6 +101,7 @@ pub struct AppState {
     pub active_registrations: AtomicU64,
     pub blocked_packets: AtomicU64,
     calls: Mutex<HashMap<String, ActiveCallRecord>>,
+    tls_listeners: Mutex<Vec<TlsListenerConnection>>,
 }
 
 impl AppState {
@@ -101,6 +121,7 @@ impl AppState {
             guard,
             locations: Arc::new(LocationStore::new()),
             traces: Arc::new(SipTraceBuffer::new()),
+            peer_health: Arc::new(PeerHealthTable::new()),
             jwt_secret,
             started_at: Utc::now(),
             active_revision: AtomicI64::new(active_revision),
@@ -110,6 +131,27 @@ impl AppState {
             active_registrations: AtomicU64::new(0),
             blocked_packets: AtomicU64::new(0),
             calls: Mutex::new(HashMap::new()),
+            tls_listeners: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn register_tls_listener(&self, listener: TlsListenerConnection) {
+        self.tls_listeners
+            .lock()
+            .expect("tls listeners lock")
+            .push(listener);
+    }
+
+    pub async fn reload_tls_certs(&self, cert_pem: &[u8], key_pem: &[u8]) {
+        let listeners = self
+            .tls_listeners
+            .lock()
+            .expect("tls listeners lock")
+            .clone();
+        for l in listeners {
+            let _ = l
+                .reload_tls_config(cert_pem.to_vec(), key_pem.to_vec())
+                .await;
         }
     }
 
@@ -139,15 +181,15 @@ impl AppState {
         id: &str,
         outbound_realm: &str,
         peer: &str,
-        bridge: Option<Arc<MediaBridge>>,
+        media: Option<ActiveMedia>,
     ) {
         if let Some(rec) = self.calls.lock().expect("calls lock").get_mut(id) {
             rec.state = "answered".to_string();
             rec.outbound_realm = outbound_realm.to_string();
             rec.peer = peer.to_string();
             rec.answered_at = Some(Utc::now());
-            if bridge.is_some() {
-                rec.bridge = bridge;
+            if media.is_some() {
+                rec.media = media;
             }
         }
     }
@@ -196,7 +238,7 @@ impl AppState {
                 started_at: r.started_at.to_rfc3339(),
                 answered_at: r.answered_at.map(|t| t.to_rfc3339()),
                 duration_secs: (now - r.started_at).num_seconds().max(0),
-                media: r.bridge.as_ref().map(|b| b.stats()).unwrap_or_default(),
+                media: r.media.as_ref().map(|b| b.stats()).unwrap_or_default(),
             })
             .collect();
         out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
